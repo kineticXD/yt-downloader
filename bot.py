@@ -60,6 +60,7 @@ _DOWNLOAD_LOCK = asyncio.Lock()
 _CANCEL_EVENTS: dict[int, asyncio.Event] = {}
 _PENDING_VIDEOS: dict[str, tuple[int, str, dict]] = {}
 _PENDING_PLAYLISTS: dict[str, dict] = {}
+_WAITING_RANGE: dict[int, str] = {}  # uid -> playlist token
 _PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
 
 
@@ -843,16 +844,18 @@ def _register_handlers(bot: Client) -> None:
         await query.answer()
         if quality == "cancel":
             _PENDING_PLAYLISTS.pop(token, None)
+            _WAITING_RANGE.pop(entry["uid"], None)
             await _safe_edit(query.message, "🛑 Cancelled.")
             return
         entry["quality"] = quality
+        _WAITING_RANGE[entry["uid"]] = token
         title = entry["meta"].get("title") or "YouTube Playlist"
         await _safe_edit(
             query.message,
             f"📃 <b>{html.escape(title[:100])}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"Selected quality: <code>{quality}</code>\n\n"
-            f"<b>Step 2 of 2:</b> Pick which videos to download:",
+            f"<b>Step 2 of 2:</b> Tap a range below — or just type one (e.g. <code>4-31</code>, <code>5-</code>, <code>12</code>):",
             markup=_playlist_range_kb(token),
         )
 
@@ -871,9 +874,11 @@ def _register_handlers(bot: Client) -> None:
         await query.answer()
         if rng == "cancel":
             _PENDING_PLAYLISTS.pop(token, None)
+            _WAITING_RANGE.pop(uid, None)
             await _safe_edit(query.message, "🛑 Cancelled.")
             return
         if rng == "back":
+            _WAITING_RANGE.pop(uid, None)
             await _safe_edit(
                 query.message,
                 _playlist_quality_text(entry["url"], entry["meta"], uid),
@@ -881,6 +886,7 @@ def _register_handlers(bot: Client) -> None:
             )
             return
         _PENDING_PLAYLISTS.pop(token, None)
+        _WAITING_RANGE.pop(uid, None)
         range_spec = "" if rng == "all" else rng
         await _run_playlist(client, query.message, uid, entry["url"], entry["quality"], range_spec, status_msg=query.message)
 
@@ -900,7 +906,17 @@ def _register_handlers(bot: Client) -> None:
          "subs", "captions", "settarget", "target", "cleartarget", "setcookies", "clearcookies"]
     ) & _auth_filter())
     async def _auto_link(client: Client, message: Message):
-        m = re.search(r"https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/\S+", message.text or "")
+        raw_text = (message.text or "").strip()
+        uid = message.from_user.id
+        # Accept custom playlist range like "4-31", "5-", "-10", or "7" during Step 2.
+        if uid in _WAITING_RANGE and re.fullmatch(r"\d+\s*-\s*\d*|\d*\s*-\s*\d+|\d+", raw_text):
+            token = _WAITING_RANGE.pop(uid, None)
+            entry = _PENDING_PLAYLISTS.pop(token, None) if token else None
+            if entry:
+                clean_range = re.sub(r"\s+", "", raw_text)
+                await _run_playlist(client, message, uid, entry["url"], entry["quality"], clean_range)
+                return
+        m = re.search(r"https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/\S+", raw_text)
         if not m:
             return
         try:
