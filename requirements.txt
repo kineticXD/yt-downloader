@@ -1,0 +1,5 @@
+kurigram==2.2.27
+TgCrypto
+Pillow>=10.0.0
+yt-dlp[default]>=2025.11.12
+yt-dlp-ejs

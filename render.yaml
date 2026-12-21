@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: yt-downloader-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: YT_COOKIES_B64
+        sync: false
+      - key: YT_USE_NODE
+        value: "1"
+      - key: YT_CONCURRENT_FRAGMENTS
+        value: "1"
+      - key: YT_CLIENT_TIMEOUT
+        value: "40"
+      - key: YT_STALL_TIMEOUT
+        value: "45"
+      - key: MAX_PLAYLIST_ITEMS
+        value: "100"
