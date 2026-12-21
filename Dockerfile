@@ -10,7 +10,7 @@ ENV PYTHONUNBUFFERED=1 \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg ca-certificates libstdc++6 libgcc-s1 libatomic1 \
+    ffmpeg gcc libc6-dev ca-certificates libstdc++6 libgcc-s1 libatomic1 \
     && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 ytbot
