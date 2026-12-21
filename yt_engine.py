@@ -287,9 +287,9 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 def _build_attempts(cookie_path: Path | None) -> list[tuple[str, Path | None]]:
     if cookie_path:
         return [
-            ("tv", cookie_path),
-            ("android_vr", None),
             ("web_safari", cookie_path),
+            ("web_embedded", cookie_path),
+            ("tv", cookie_path),
             ("mweb", cookie_path),
             ("default", cookie_path),
         ]
@@ -445,8 +445,11 @@ def download_media_sync(
             "-f", format_selector(quality),
             "-o", str(attempt_dir / "%(title).95s [%(id)s].%(ext)s"),
         ]
-        if use_node and has_node:
-            cmd.extend(["--js-runtimes", "node"])
+        node_bin = shutil.which("node")
+        if use_node and node_bin:
+            cmd.extend(["--js-runtimes", f"node:{node_bin}"])
+        if os.environ.get("YT_EJS_REMOTE", "0").strip().lower() in {"1", "true", "yes"}:
+            cmd.extend(["--remote-components", "ejs:github"])
         ck = _copy_cookie_attempt(ck_source, attempt_dir)
         if ck:
             cmd.extend(["--cookies", str(ck)])
@@ -510,8 +513,13 @@ def download_media_sync(
 
             reader.join(timeout=2)
             if proc.returncode != 0:
-                tail = " | ".join(lines[-3:]) or f"exit code {proc.returncode}"
-                raise RuntimeError(tail[:600])
+                key_lines = [
+                    ln for ln in lines
+                    if any(k in ln.lower() for k in ("ejs", "challenge", "node", "javascript", "heap", "memory", "sabr", "error:", "warning:"))
+                ]
+                chosen = (key_lines[-5:] if key_lines else lines[-4:])
+                tail = " | ".join(chosen) or f"exit code {proc.returncode}"
+                raise RuntimeError(tail[:800])
 
             info: dict = {}
             info_files = list(attempt_dir.glob("*.info.json"))

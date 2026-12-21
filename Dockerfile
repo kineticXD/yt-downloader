@@ -6,7 +6,7 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     MALLOC_ARENA_MAX=2 \
     OMP_THREAD_LIMIT=1 \
-    NODE_OPTIONS="--max-old-space-size=128" \
+    NODE_OPTIONS="--max-old-space-size=256" \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
