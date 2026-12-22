@@ -554,13 +554,15 @@ async def _run_playlist(
                     msg_err = str(item_exc)
                     logger.warning("Playlist #%s failed: %s", pos, msg_err)
                     failed.append(f"#{pos} {entry['title'][:34]}")
-                    if "bot-verification" in msg_err.lower() or "rotated" in msg_err.lower():
+                    low_err = msg_err.lower()
+                    if any(k in low_err for k in ("bot-verification", "rotated", "private or unavailable")):
                         bot_blocks += 1
-                        if bot_blocks >= 2:
+                        if bot_blocks >= 3:
                             await _safe_edit(
                                 status,
-                                "⚠️ <b>Stopped early after 2 consecutive YouTube bot/cookie blocks.</b>\n"
-                                "Update <code>YT_COOKIES_B64</code> (or use /setcookies) and retry.",
+                                "⚠️ <b>Stopped early after 3 consecutive blocked/unavailable videos.</b>\n"
+                                "YouTube is returning unavailable/bot errors for this cookie or server IP. "
+                                "Try a fresh cookie in <code>YT_COOKIES_B64</code> (or test a single public video).",
                             )
                             return
                     else:

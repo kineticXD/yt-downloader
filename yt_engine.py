@@ -292,6 +292,9 @@ def _build_attempts(cookie_path: Path | None) -> list[tuple[str, Path | None]]:
             ("tv", cookie_path),
             ("mweb", cookie_path),
             ("default", cookie_path),
+            # Fallback without cookies in case the cookie account is flagged/restricted
+            ("android_vr", None),
+            ("default", None),
         ]
     return [
         ("android_vr", None),
