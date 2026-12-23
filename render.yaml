@@ -1,9 +1,10 @@
 services:
   - type: web
-    name: yt-downloader-bot
+    name: yt-playlist-downloader
     runtime: docker
     plan: free
     healthCheckPath: /health
+    autoDeploy: true
     envVars:
       - key: API_ID
         sync: false
@@ -17,11 +18,21 @@ services:
         sync: false
       - key: YT_USE_NODE
         value: "1"
-      - key: YT_CONCURRENT_FRAGMENTS
-        value: "1"
-      - key: YT_CLIENT_TIMEOUT
-        value: "40"
-      - key: YT_STALL_TIMEOUT
-        value: "45"
       - key: MAX_PLAYLIST_ITEMS
-        value: "100"
+        value: "50"
+      - key: MAX_PLAYLIST_SCAN
+        value: "1000"
+      - key: ITEM_PAUSE_SECONDS
+        value: "5"
+      - key: YT_SOCKET_TIMEOUT
+        value: "20"
+      - key: YT_SCAN_TIMEOUT
+        value: "120"
+      - key: YT_EXTRACT_TIMEOUT
+        value: "120"
+      - key: YT_STALL_TIMEOUT
+        value: "180"
+      - key: YT_DOWNLOAD_TIMEOUT
+        value: "3600"
+      - key: YT_MAX_FILE_MB
+        value: "1900"

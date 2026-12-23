@@ -1,12 +1,8 @@
-"""Lightweight subprocess yt-dlp engine tuned for Render 512MB free tier.
+"""Low-memory, sequential playlist engine for a private Telegram bot.
 
-Handles:
-- Single YouTube videos / Shorts / MP3 audio
-- Sequential playlist scanning & per-item download
-- YouTube captions formatted cleanly for Telegram (1024-char limit)
-- Official & auto-generated subtitles -> .srt + clean .txt transcript
-- Safe Netscape cookie loading from YT_COOKIES_B64 or local file
-- Killable OS subprocesses with extract timeout & stall timeout
+Uses yt-dlp's normal extractor/client selection. It does not rotate proxies,
+forge tokens, or attempt to bypass access controls. A YouTube 403/429 stops the
+queue so the bot does not waste time repeating the same blocked request.
 """
 from __future__ import annotations
 
@@ -26,38 +22,46 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
-
-from PIL import Image
+from urllib.parse import parse_qs, urlsplit
 
 logger = logging.getLogger("yt_engine")
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/tmp/yt-playlist-bot-data"))
 COOKIE_PATH = Path(os.environ.get("YT_COOKIES_FILE", str(DATA_DIR / "youtube_cookies.txt")))
+MAX_PLAYLIST_ITEMS = max(1, int(os.environ.get("MAX_PLAYLIST_ITEMS", "50") or 50))
+MAX_PLAYLIST_SCAN = max(1, int(os.environ.get("MAX_PLAYLIST_SCAN", "1000") or 1000))
 MAX_YT_FILE_MB = max(0, int(os.environ.get("YT_MAX_FILE_MB", "1900") or 1900))
-SOCKET_TIMEOUT = max(10, int(os.environ.get("YT_SOCKET_TIMEOUT", "15") or 15))
-CLIENT_TIMEOUT = max(15, int(os.environ.get("YT_CLIENT_TIMEOUT", "40") or 40))
-STALL_TIMEOUT = max(25, int(os.environ.get("YT_STALL_TIMEOUT", "45") or 45))
-MAX_PLAYLIST_ITEMS = max(1, int(os.environ.get("MAX_PLAYLIST_ITEMS", "100") or 100))
-
-ALLOWED_QUALITIES = {"best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "audio"}
-_COOKIE_LOCK = threading.Lock()
+SOCKET_TIMEOUT = max(10, int(os.environ.get("YT_SOCKET_TIMEOUT", "20") or 20))
+SCAN_TIMEOUT = max(30, int(os.environ.get("YT_SCAN_TIMEOUT", "120") or 120))
+EXTRACT_TIMEOUT = max(30, int(os.environ.get("YT_EXTRACT_TIMEOUT", "120") or 120))
+STALL_TIMEOUT = max(45, int(os.environ.get("YT_STALL_TIMEOUT", "180") or 180))
+DOWNLOAD_TIMEOUT = max(300, int(os.environ.get("YT_DOWNLOAD_TIMEOUT", "3600") or 3600))
+COOKIE_LOCK = threading.Lock()
 
 
 class YouTubeError(RuntimeError):
-    """Raised when extraction or download fails across all strategies."""
+    """An extraction or download failure, with a machine-readable category."""
+
+    def __init__(self, message: str, category: str = "other") -> None:
+        super().__init__(message)
+        self.category = category
+
+
+class YouTubeAccessError(YouTubeError):
+    """YouTube or the source server refused automated access / rate-limited us."""
 
 
 def validate_youtube_url(value: str) -> str:
-    candidate = (value or "").strip().strip("<>[](){}.,;\"'")
+    candidate = (value or "").strip().strip("<>()[]{}.,;\"'")
     if not candidate:
-        raise ValueError("Send a valid YouTube URL.")
+        raise ValueError("Send a YouTube playlist URL.")
     if not re.match(r"^https?://", candidate, re.IGNORECASE):
         candidate = "https://" + candidate
     try:
         parsed = urlsplit(candidate)
     except ValueError as exc:
         raise ValueError("That URL is not valid.") from exc
+
     host = (parsed.hostname or "").lower().rstrip(".")
     allowed = (
         host == "youtu.be"
@@ -67,81 +71,61 @@ def validate_youtube_url(value: str) -> str:
         or host.endswith(".youtube-nocookie.com")
     )
     if parsed.scheme not in {"http", "https"} or not allowed or not parsed.path:
-        raise ValueError("Only YouTube video, Shorts, playlist, and youtu.be links are supported.")
+        raise ValueError("Only YouTube playlist links are supported.")
     if parsed.username or parsed.password:
-        raise ValueError("URLs with login credentials are not accepted.")
+        raise ValueError("URLs containing login credentials are not accepted.")
+    if not parse_qs(parsed.query).get("list"):
+        raise ValueError("That link does not contain a playlist ID (list=...).")
     return candidate
 
 
 def is_playlist_url(url: str) -> bool:
     try:
         parsed = urlsplit(url)
+        return bool(parse_qs(parsed.query).get("list"))
     except ValueError:
         return False
-    path = (parsed.path or "").lower()
-    qs = parsed.query or ""
-    has_list = bool(re.search(r"(?:^|&)list=[^&]+", qs))
-    has_video = bool(re.search(r"(?:^|&)v=[^&]+", qs))
-    return has_list and (path.startswith("/playlist") or not has_video)
 
 
 def parse_playlist_range(spec: str, total: int) -> tuple[int, int]:
-    """Parse 1-based range like '', '1-10', '5-', '-8', or '3'."""
+    """Parse a 1-based range: '', '1-10', '5-', '-8', or '3'."""
     if total <= 0:
-        raise ValueError("Playlist contains no accessible videos.")
+        raise ValueError("The playlist contains no accessible entries.")
     raw = (spec or "").strip()
     if not raw:
-        return 1, total
-    m = re.fullmatch(r"(\d+)?\s*-\s*(\d+)?", raw)
-    if m:
-        s_str, e_str = m.groups()
-        if not s_str and not e_str:
-            raise ValueError("Range must look like 1-10, 5-, -8, or 3.")
-        start = int(s_str) if s_str else 1
-        end = int(e_str) if e_str else total
-    elif re.fullmatch(r"\d+", raw):
-        start = end = int(raw)
+        start, end = 1, total
     else:
-        raise ValueError("Range must look like 1-10, 5-, -8, or 3.")
+        match = re.fullmatch(r"(\d+)?\s*-\s*(\d+)?", raw)
+        if match:
+            left, right = match.groups()
+            if not left and not right:
+                raise ValueError("Use a range such as 1-10, 5-, -8, or 3.")
+            start = int(left) if left else 1
+            end = int(right) if right else total
+        elif re.fullmatch(r"\d+", raw):
+            start = end = int(raw)
+        else:
+            raise ValueError("Use a range such as 1-10, 5-, -8, or 3.")
+
     start = max(1, start)
     end = min(total, end)
     if start > end:
-        raise ValueError(f"Invalid range '{raw}' for a playlist with {total} video(s).")
+        raise ValueError(f"Invalid range '{raw}' for a playlist with {total} entries.")
     return start, end
 
 
-def build_youtube_caption(info: dict, index: int | None = None, total: int | None = None) -> str:
-    """Format a Telegram caption from YouTube's own title, channel, description & link."""
-    title = str(info.get("title") or "YouTube video").strip()
-    uploader = str(info.get("uploader") or info.get("channel") or "").strip()
-    desc = str(info.get("description") or "").strip()
-    webpage_url = str(info.get("webpage_url") or info.get("original_url") or "").strip()
-
-    header = f"[{index}/{total}] {title}" if (index is not None and total is not None) else title
-    lines = [header]
-    if uploader:
-        lines.append(f"Channel: {uploader}")
-    if desc:
-        compact = re.sub(r"\n{3,}", "\n\n", desc).strip()
-        if len(compact) > 550:
-            compact = compact[:547].rstrip() + "..."
-        lines.extend(["", compact])
-    if webpage_url:
-        lines.extend(["", webpage_url])
-    return "\n".join(lines)[:1024]
-
-
 def format_selector(quality: str) -> str:
-    q = (quality or "720p").lower()
-    if q == "audio":
-        return "bestaudio/best"
+    q = (quality or "480p").lower()
     if q == "best":
-        return "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/best"
+        # Keep the free-tier memory and file-size profile predictable.
+        return "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/best[height<=720]"
+    if q not in {"360p", "480p", "720p", "1080p"}:
+        q = "480p"
     height = int(q[:-1])
     return (
         f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
         f"bv*[height<={height}]+ba/"
-        f"b[height<={height}]/best[height<={height}]/best"
+        f"b[height<={height}]/best"
     )
 
 
@@ -157,23 +141,23 @@ def is_netscape_cookies(raw: bytes) -> bool:
     for line in text.splitlines():
         if line.startswith("#") or not line.strip():
             continue
-        cols = line.split("\t")
-        if len(cols) >= 7 and "youtube.com" in cols[0].lower():
+        columns = line.split("\t")
+        if len(columns) >= 7 and "youtube.com" in columns[0].lower():
             return True
     return False
 
 
 def save_cookies(raw: bytes) -> Path:
     if not is_netscape_cookies(raw):
-        raise ValueError("Invalid format. Export YouTube cookies in Netscape cookies.txt format.")
+        raise ValueError("Invalid cookies file. Use Netscape cookies.txt format.")
     COOKIE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = COOKIE_PATH.with_name(COOKIE_PATH.name + ".tmp")
-    tmp.write_bytes(raw)
+    temporary = COOKIE_PATH.with_name(COOKIE_PATH.name + ".tmp")
+    temporary.write_bytes(raw)
     try:
-        os.chmod(tmp, 0o600)
+        os.chmod(temporary, 0o600)
     except OSError:
         pass
-    os.replace(tmp, COOKIE_PATH)
+    os.replace(temporary, COOKIE_PATH)
     try:
         os.chmod(COOKIE_PATH, 0o600)
     except OSError:
@@ -182,6 +166,7 @@ def save_cookies(raw: bytes) -> Path:
 
 
 def load_cookie_file() -> Path | None:
+    """Load an optional Netscape cookie file; env secret takes precedence."""
     encoded = os.environ.get("YT_COOKIES_B64", "").strip()
     if encoded:
         compact = re.sub(r"\s+", "", encoded)
@@ -191,15 +176,15 @@ def load_cookie_file() -> Path | None:
         except (binascii.Error, ValueError) as exc:
             raise ValueError("YT_COOKIES_B64 is not valid Base64.") from exc
         if not is_netscape_cookies(raw):
-            raise ValueError("YT_COOKIES_B64 decoded, but is not a valid Netscape cookies.txt.")
+            raise ValueError("YT_COOKIES_B64 is not a Netscape cookies.txt file.")
         digest = hashlib.sha256(raw).hexdigest()
-        with _COOKIE_LOCK:
-            current = None
+        with COOKIE_LOCK:
+            existing_digest = None
             try:
-                current = hashlib.sha256(COOKIE_PATH.read_bytes()).hexdigest()
+                existing_digest = hashlib.sha256(COOKIE_PATH.read_bytes()).hexdigest()
             except OSError:
                 pass
-            if current != digest:
+            if digest != existing_digest:
                 save_cookies(raw)
         return COOKIE_PATH
 
@@ -208,75 +193,60 @@ def load_cookie_file() -> Path | None:
             raw = COOKIE_PATH.read_bytes()
         except OSError:
             return None
-        if raw and is_netscape_cookies(raw):
+        if is_netscape_cookies(raw):
             return COOKIE_PATH
     return None
 
 
 def clear_cookies() -> bool:
     os.environ.pop("YT_COOKIES_B64", None)
-    if COOKIE_PATH.is_file():
+    try:
         COOKIE_PATH.unlink()
         return True
-    return False
+    except FileNotFoundError:
+        return False
 
 
-def srt_to_plain_text(srt_text: str) -> str:
-    """Strip SRT sequence numbers, timestamps, and inline tags into a readable transcript."""
-    lines: list[str] = []
-    seen_last = ""
-    for raw in (srt_text or "").splitlines():
-        s = raw.strip()
-        if not s:
-            continue
-        if re.fullmatch(r"\d+", s):
-            continue
-        if "-->" in s:
-            continue
-        if s.upper().startswith(("WEBVTT", "KIND:", "LANGUAGE:")):
-            continue
-        cleaned = re.sub(r"<[^>]+>", "", s).strip()
-        cleaned = re.sub(r"\s+", " ", cleaned)
-        if not cleaned or cleaned == seen_last:
-            continue
-        lines.append(cleaned)
-        seen_last = cleaned
-    return "\n".join(lines).strip()
+def build_youtube_caption(info: dict, index: int, total: int) -> str:
+    title = str(info.get("title") or "YouTube video").strip()
+    channel = str(info.get("uploader") or info.get("channel") or "").strip()
+    description = re.sub(r"\n{3,}", "\n\n", str(info.get("description") or "").strip())
+    webpage_url = str(info.get("webpage_url") or info.get("original_url") or "").strip()
+    lines = [f"[{index}/{total}] {title}"]
+    if channel:
+        lines.append(f"Channel: {channel}")
+    if description:
+        lines.extend(["", description[:350]])
+    if webpage_url:
+        lines.extend(["", webpage_url])
+    return "\n".join(lines)[:1024]
 
 
-def prepare_thumbnail(attempt_dir: Path) -> str | None:
-    candidates = [
-        p for p in attempt_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
-    ]
-    if not candidates:
-        return None
-    src = max(candidates, key=lambda x: x.stat().st_mtime)
-    out = attempt_dir / "yt_thumb.jpg"
-    try:
-        with Image.open(src) as img:
-            img = img.convert("RGB")
-            img.thumbnail((320, 320), Image.Resampling.LANCZOS)
-            quality = 85
-            img.save(out, format="JPEG", quality=quality, optimize=True)
-            while out.stat().st_size > 200 * 1024 and quality > 45:
-                quality -= 8
-                img.save(out, format="JPEG", quality=quality, optimize=True)
-        return str(out) if out.stat().st_size <= 200 * 1024 else None
-    except Exception:
-        return None
+def classify_error(error_text: str) -> str:
+    low = (error_text or "").lower()
+    if "429" in low or "too many requests" in low or "rate limit" in low:
+        return "rate_limited"
+    if "403" in low or "forbidden" in low:
+        return "forbidden"
+    if "sign in to confirm" in low or "not a bot" in low or "bot verification" in low:
+        return "verification_required"
+    if "private video" in low or "video unavailable" in low or "unavailable" in low:
+        return "unavailable"
+    if "timed out" in low or "timeout" in low:
+        return "timeout"
+    return "other"
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
+def _kill_process_tree(proc: subprocess.Popen) -> None:
     try:
         if hasattr(os, "killpg"):
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         else:
             proc.kill()
-    except Exception:
+    except (ProcessLookupError, PermissionError, OSError):
         try:
             proc.kill()
-        except Exception:
+        except OSError:
             pass
     try:
         proc.wait(timeout=3)
@@ -284,66 +254,52 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         pass
 
 
-def _build_attempts(cookie_path: Path | None) -> list[tuple[str, Path | None]]:
-    if cookie_path:
-        return [
-            ("web_safari", cookie_path),
-            ("web_embedded", cookie_path),
-            ("tv", cookie_path),
-            ("mweb", cookie_path),
-            ("default", cookie_path),
-            # Fallback without cookies in case the cookie account is flagged/restricted
-            ("android_vr", None),
-            ("default", None),
-        ]
-    return [
-        ("android_vr", None),
-        ("tv", None),
-        ("web_safari", None),
-        ("mweb", None),
-        ("default", None),
-    ]
-
-
-def _classify_error(err: str) -> str:
-    low = (err or "").lower()
-    if "not a bot" in low or "sign in to confirm" in low:
-        return "bot-verification challenge"
-    if "rotated" in low and "cookies" in low:
-        return "cookies rotated/expired"
-    if "requested format is not available" in low or "only images are available" in low:
-        return "no compatible formats (check Node/yt-dlp-ejs)"
-    if "private video" in low or "video unavailable" in low:
-        return "private or unavailable video"
-    if "429" in low:
-        return "rate-limited (429)"
-    if "403" in low:
-        return "forbidden (403)"
-    return "yt-dlp error"
-
-
-def _copy_cookie_attempt(cookie_path: Path | None, out_dir: Path) -> Path | None:
+def _copy_cookie(cookie_path: Path | None, folder: Path) -> Path | None:
     if not cookie_path or not cookie_path.is_file():
         return None
-    copy_path = out_dir / "cookies_attempt.txt"
+    target = folder / "cookies.txt"
     try:
-        shutil.copy2(cookie_path, copy_path)
-        return copy_path
+        shutil.copy2(cookie_path, target)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        return target
     except OSError:
         return cookie_path
 
 
-def _find_media_file(info: dict, out_dir: Path) -> Path | None:
-    for key in ("filepath", "_filename"):
-        val = info.get(key)
-        if val and Path(val).is_file():
-            return Path(val)
-    for item in (info.get("requested_downloads") or []):
-        if isinstance(item, dict) and item.get("filepath") and Path(item["filepath"]).is_file():
-            return Path(item["filepath"])
-    media_exts = {".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".opus"}
-    cands = [p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in media_exts]
-    return max(cands, key=lambda p: p.stat().st_size) if cands else None
+def _communicate_cancellable(
+    proc: subprocess.Popen,
+    timeout: int,
+    cancel_event: asyncio.Event | None,
+) -> tuple[str, str]:
+    """Drain stdout/stderr while polling timeout and cancellation (avoids pipe deadlocks)."""
+    result: dict[str, str] = {}
+    errors: list[BaseException] = []
+
+    def collect() -> None:
+        try:
+            stdout, stderr = proc.communicate()
+            result["stdout"] = stdout or ""
+            result["stderr"] = stderr or ""
+        except BaseException as exc:  # pragma: no cover - defensive thread boundary
+            errors.append(exc)
+
+    thread = threading.Thread(target=collect, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + timeout
+    while thread.is_alive():
+        if cancel_event and cancel_event.is_set():
+            _kill_process_tree(proc)
+            raise YouTubeError("Playlist scan cancelled.", "cancelled")
+        if time.monotonic() >= deadline:
+            _kill_process_tree(proc)
+            raise YouTubeError(f"Playlist scan timed out after {timeout}s.", "timeout")
+        thread.join(timeout=0.25)
+    if errors:
+        raise YouTubeError(f"Could not read extractor output: {errors[0]}", "other")
+    return result.get("stdout", ""), result.get("stderr", "")
 
 
 def extract_playlist_sync(
@@ -351,56 +307,89 @@ def extract_playlist_sync(
     cookie_path: Path | None,
     cancel_event: asyncio.Event | None = None,
 ) -> tuple[str, list[dict]]:
-    """Fast flat playlist scan using a killable yt-dlp subprocess."""
-    with tempfile.TemporaryDirectory(prefix="ytpl-scan-") as tmp:
-        cmd = [
+    """Read the first MAX_PLAYLIST_SCAN playlist entries using flat extraction."""
+    clean_url = validate_youtube_url(url)
+    with tempfile.TemporaryDirectory(prefix="ytpl-scan-") as temp:
+        folder = Path(temp)
+        command = [
             sys.executable, "-m", "yt_dlp",
             "--flat-playlist",
             "--dump-single-json",
+            "--playlist-end", str(MAX_PLAYLIST_SCAN),
+            "--yes-playlist",
             "--no-warnings",
             "--no-cache-dir",
             "--force-ipv4",
             "--socket-timeout", str(SOCKET_TIMEOUT),
+            "--retries", "2",
+            "--extractor-retries", "2",
         ]
-        ck = _copy_cookie_attempt(cookie_path, Path(tmp))
-        if ck:
-            cmd.extend(["--cookies", str(ck)])
-        cmd.append(url)
-
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True,
-        )
-        deadline = time.monotonic() + 60.0
-        while proc.poll() is None:
-            if cancel_event and cancel_event.is_set():
-                _kill_tree(proc)
-                raise YouTubeError("Playlist scan cancelled.")
-            if time.monotonic() > deadline:
-                _kill_tree(proc)
-                raise YouTubeError("Playlist scan timed out (60s).")
-            time.sleep(0.25)
-        stdout, stderr = proc.communicate(timeout=5)
+        cookies = _copy_cookie(cookie_path, folder)
+        if cookies:
+            command.extend(["--cookies", str(cookies)])
+        command.append(clean_url)
+        try:
+            proc = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise YouTubeError(f"Could not start yt-dlp: {exc}", "runtime") from exc
+        stdout, stderr = _communicate_cancellable(proc, SCAN_TIMEOUT, cancel_event)
         if proc.returncode != 0:
-            raise YouTubeError(f"Could not read playlist: {(stderr or stdout or 'unknown error')[:400]}")
+            message = (stderr or stdout or f"yt-dlp exited with code {proc.returncode}").strip()
+            category = classify_error(message)
+            cls = YouTubeAccessError if category in {"forbidden", "rate_limited", "verification_required"} else YouTubeError
+            raise cls(message[-1200:], category)
+
+    try:
         payload = json.loads(stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise YouTubeError(f"yt-dlp returned invalid playlist data: {exc}", "parse") from exc
 
     title = str(payload.get("title") or "YouTube Playlist").strip()
     entries: list[dict] = []
-    for item in (payload.get("entries") or []):
+    for item in payload.get("entries") or []:
         if not isinstance(item, dict):
             continue
-        vid_id = str(item.get("id") or "").strip()
-        raw_url = str(item.get("url") or "").strip()
-        entry_url = raw_url if raw_url.startswith("http") else (f"https://www.youtube.com/watch?v={vid_id}" if vid_id else "")
-        if not entry_url:
-            continue
+        video_id = str(item.get("id") or "").strip()
+        item_url = str(item.get("webpage_url") or item.get("url") or "").strip()
+        if not item_url.startswith(("http://", "https://")):
+            if not video_id:
+                continue
+            item_url = f"https://www.youtube.com/watch?v={video_id}"
         entries.append({
-            "id": vid_id,
-            "title": str(item.get("title") or vid_id or "Untitled").strip(),
-            "url": entry_url,
+            "id": video_id,
+            "title": str(item.get("title") or video_id or "Untitled").strip(),
+            "url": item_url,
         })
+
+    if not entries:
+        raise YouTubeError("No playlist entries were returned. The playlist may be empty, private, or inaccessible.", "empty")
     return title, entries
+
+
+def _find_media(folder: Path, info: dict) -> Path | None:
+    for key in ("filepath", "_filename"):
+        value = info.get(key)
+        if value and Path(value).is_file():
+            return Path(value)
+    for item in info.get("requested_downloads") or []:
+        if isinstance(item, dict):
+            value = item.get("filepath")
+            if value and Path(value).is_file():
+                return Path(value)
+    extensions = {".mp4", ".m4v", ".mkv", ".webm", ".mov"}
+    candidates = [
+        path for path in folder.iterdir()
+        if path.is_file() and path.suffix.lower() in extensions and not path.name.endswith(".part")
+    ]
+    return max(candidates, key=lambda path: path.stat().st_size) if candidates else None
 
 
 def download_media_sync(
@@ -411,227 +400,126 @@ def download_media_sync(
     progress_state: dict,
     cancel_event: asyncio.Event | None = None,
 ) -> tuple[Path, dict]:
-    """Download one YouTube video/Short/audio using low-RAM subprocess attempts."""
+    """Download exactly one playlist entry using yt-dlp's normal client selection."""
+    root_dir.mkdir(parents=True, exist_ok=True)
     use_node = os.environ.get("YT_USE_NODE", "1").strip().lower() in {"1", "true", "yes"}
-    has_node = bool(shutil.which("node"))
-    attempts = _build_attempts(cookie_path)
-    failures: list[str] = []
+    node_binary = shutil.which("node") if use_node else None
 
-    for idx, (client_name, ck_source) in enumerate(attempts, start=1):
-        if cancel_event and cancel_event.is_set():
-            raise YouTubeError("Cancelled by user.")
-
-        attempt_dir = root_dir / f"a{idx}_{client_name}"
-        attempt_dir.mkdir(parents=True, exist_ok=True)
-        progress_state["text"] = f"Trying {client_name} ({idx}/{len(attempts)})..."
-
-        cmd = [
-            sys.executable, "-m", "yt_dlp",
-            "--no-playlist",
-            "--newline",
-            "--progress",
-            "--no-colors",
-            "--no-part",
-            "--no-continue",
-            "--no-cache-dir",
-            "--force-ipv4",
-            "--http-chunk-size", "10M",
-            "--write-thumbnail",
-            "--write-info-json",
-            "--force-overwrites",
-            "--socket-timeout", str(SOCKET_TIMEOUT),
-            "--retries", "1",
-            "--fragment-retries", "2",
-            "--extractor-retries", "1",
-            "--concurrent-fragments", os.environ.get("YT_CONCURRENT_FRAGMENTS", "1"),
-            "--extractor-args", f"youtube:player_client={client_name}",
-            "-f", format_selector(quality),
-            "-o", str(attempt_dir / "%(title).95s [%(id)s].%(ext)s"),
-        ]
-        node_bin = shutil.which("node")
-        if use_node and node_bin:
-            cmd.extend(["--js-runtimes", f"node:{node_bin}"])
-        if os.environ.get("YT_EJS_REMOTE", "0").strip().lower() in {"1", "true", "yes"}:
-            cmd.extend(["--remote-components", "ejs:github"])
-        ck = _copy_cookie_attempt(ck_source, attempt_dir)
-        if ck:
-            cmd.extend(["--cookies", str(ck)])
-        if quality == "audio":
-            cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "192K"])
-        else:
-            cmd.extend(["--merge-output-format", "mp4"])
-        if MAX_YT_FILE_MB:
-            cmd.extend(["--max-filesize", f"{MAX_YT_FILE_MB}M"])
-        cmd.append(url)
-
-        proc: subprocess.Popen | None = None
-        lines: list[str] = []
-        started_dl = threading.Event()
-        last_activity = [time.monotonic()]
-        try:
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1, errors="replace", start_new_session=True,
-            )
-
-            def _reader() -> None:
-                assert proc is not None and proc.stdout is not None
-                for raw in proc.stdout:
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    lines.append(line)
-                    if len(lines) > 80:
-                        lines.pop(0)
-                    if "[download]" in line and "%" in line:
-                        started_dl.set()
-                        last_activity[0] = time.monotonic()
-                        detail = re.sub(r"\s+", " ", line.replace("[download]", "")).strip()[:72]
-                        progress_state["text"] = f"{client_name}: {detail}"
-                    elif "[Merger]" in line or "[ExtractAudio]" in line:
-                        started_dl.set()
-                        last_activity[0] = time.monotonic()
-                        progress_state["text"] = f"{client_name}: merging/processing media..."
-
-            reader = threading.Thread(target=_reader, daemon=True)
-            reader.start()
-
-            extract_deadline = time.monotonic() + CLIENT_TIMEOUT
-            total_deadline = time.monotonic() + max(240, CLIENT_TIMEOUT * 6)
-            while proc.poll() is None:
-                if cancel_event and cancel_event.is_set():
-                    _kill_tree(proc)
-                    raise YouTubeError("Cancelled by user.")
-                now = time.monotonic()
-                if not started_dl.is_set() and now > extract_deadline:
-                    _kill_tree(proc)
-                    raise TimeoutError(f"{client_name} timed out extracting ({CLIENT_TIMEOUT}s)")
-                if started_dl.is_set() and (now - last_activity[0]) > STALL_TIMEOUT:
-                    _kill_tree(proc)
-                    raise TimeoutError(f"{client_name} stalled for {STALL_TIMEOUT}s")
-                if now > total_deadline:
-                    _kill_tree(proc)
-                    raise TimeoutError(f"{client_name} exceeded total timeout")
-                time.sleep(0.3)
-
-            reader.join(timeout=2)
-            if proc.returncode != 0:
-                key_lines = [
-                    ln for ln in lines
-                    if any(k in ln.lower() for k in ("ejs", "challenge", "node", "javascript", "heap", "memory", "sabr", "error:", "warning:"))
-                ]
-                chosen = (key_lines[-5:] if key_lines else lines[-4:])
-                tail = " | ".join(chosen) or f"exit code {proc.returncode}"
-                raise RuntimeError(tail[:800])
-
-            info: dict = {}
-            info_files = list(attempt_dir.glob("*.info.json"))
-            if info_files:
-                try:
-                    info = json.loads(info_files[0].read_text(encoding="utf-8", errors="replace"))
-                except Exception:
-                    info = {}
-
-            downloaded = _find_media_file(info, attempt_dir)
-            if not downloaded:
-                raise RuntimeError("yt-dlp finished but no media file was produced.")
-            info.setdefault("webpage_url", url)
-            return downloaded, info
-        except Exception as exc:  # noqa: BLE001
-            if proc is not None and proc.poll() is None:
-                _kill_tree(proc)
-            if cancel_event and cancel_event.is_set():
-                raise
-            err_str = re.sub(r"\s+", " ", str(exc)).strip()[:400]
-            cat = _classify_error(err_str)
-            logger.warning("Attempt %s/%s (%s) failed [%s]: %s", idx, len(attempts), client_name, cat, err_str)
-            failures.append(f"{idx}. {client_name}: {cat}")
-            shutil.rmtree(attempt_dir, ignore_errors=True)
-
-    raise YouTubeError("All YouTube clients failed:\n" + "\n".join(failures))
-
-
-def download_subtitles_sync(
-    url: str,
-    lang: str,
-    root_dir: Path,
-    cookie_path: Path | None,
-) -> tuple[str, Path, Path]:
-    """Download official or auto-generated subtitles and produce (.srt, .txt)."""
-    clean_lang = re.sub(r"[^a-zA-Z0-9_-]", "", lang or "en") or "en"
-    out_dir = root_dir / "subs"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [
+    command = [
         sys.executable, "-m", "yt_dlp",
         "--no-playlist",
-        "--skip-download",
-        "--write-subs",
-        "--write-auto-subs",
-        "--sub-langs", f"{clean_lang},en.*",
-        "--convert-subs", "srt",
-        "--write-info-json",
+        "--newline",
+        "--progress",
+        "--no-colors",
         "--no-cache-dir",
         "--force-ipv4",
         "--socket-timeout", str(SOCKET_TIMEOUT),
-        "-o", str(out_dir / "%(title).80s [%(id)s].%(ext)s"),
+        "--retries", "2",
+        "--fragment-retries", "2",
+        "--extractor-retries", "2",
+        "--concurrent-fragments", "1",
+        "--write-info-json",
+        "--merge-output-format", "mp4",
+        "--format", format_selector(quality),
+        "--output", str(root_dir / "%(title).90B [%(id)s].%(ext)s"),
     ]
-    if os.environ.get("YT_USE_NODE", "1").strip().lower() in {"1", "true", "yes"} and shutil.which("node"):
-        cmd.extend(["--js-runtimes", "node"])
-    ck = _copy_cookie_attempt(cookie_path, out_dir)
-    if ck:
-        cmd.extend(["--cookies", str(ck)])
-    cmd.append(url)
+    if node_binary:
+        command.extend(["--js-runtimes", f"node:{node_binary}"])
+    cookies = _copy_cookie(cookie_path, root_dir)
+    if cookies:
+        command.extend(["--cookies", str(cookies)])
+    if MAX_YT_FILE_MB:
+        command.extend(["--max-filesize", f"{MAX_YT_FILE_MB}M"])
+    command.append(url)
 
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, start_new_session=True,
-    )
-    deadline = time.monotonic() + 60.0
-    while proc.poll() is None:
-        if time.monotonic() > deadline:
-            _kill_tree(proc)
-            raise YouTubeError("Subtitle extraction timed out (60s).")
-        time.sleep(0.25)
-    out, _ = proc.communicate(timeout=5)
-    srt_files = sorted(out_dir.glob("*.srt"))
-    if not srt_files:
-        raise YouTubeError(f"No subtitles found for '{clean_lang}'. {(out or '')[-300:]}")
-    srt_path = srt_files[0]
-    title = srt_path.stem
-    info_files = list(out_dir.glob("*.info.json"))
-    if info_files:
-        try:
-            info = json.loads(info_files[0].read_text(encoding="utf-8", errors="replace"))
-            title = str(info.get("title") or title).strip()
-        except Exception:
-            pass
-    txt_path = out_dir / f"{srt_path.stem}.txt"
-    plain = srt_to_plain_text(srt_path.read_text(encoding="utf-8", errors="replace"))
-    txt_path.write_text(plain or "(empty transcript)", encoding="utf-8")
-    return title, srt_path, txt_path
-
-
-def fetch_oembed_preview(url: str, timeout: float = 3.5) -> dict:
-    """Fast, cookie-free YouTube oEmbed metadata lookup (~150ms, 0 extra RAM)."""
-    import urllib.parse
-    import urllib.request
-
-    api = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe="")
-    req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
+    progress_state["text"] = "Starting yt-dlp..."
+    output_lines: list[str] = []
+    started_download = threading.Event()
+    last_activity = [time.monotonic()]
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return {
-                "title": str(data.get("title") or "").strip(),
-                "author": str(data.get("author_name") or "").strip(),
-                "thumbnail_url": str(data.get("thumbnail_url") or "").strip(),
-            }
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise YouTubeError(f"Could not start yt-dlp: {exc}", "runtime") from exc
+
+    def read_output() -> None:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            output_lines.append(line)
+            if len(output_lines) > 100:
+                del output_lines[:20]
+            last_activity[0] = time.monotonic()
+            low = line.lower()
+            if "[download]" in low and "%" in line:
+                started_download.set()
+                detail = re.sub(r"\s+", " ", line.replace("[download]", "")).strip()
+                progress_state["text"] = detail[:100]
+            elif any(marker in line for marker in ("[Merger]", "[Fixup", "[Metadata]")):
+                started_download.set()
+                progress_state["text"] = line[:100]
+            elif "destination:" in low:
+                progress_state["text"] = line[-100:]
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    start_time = time.monotonic()
+    extract_deadline = start_time + EXTRACT_TIMEOUT
+    total_deadline = start_time + DOWNLOAD_TIMEOUT
+
+    try:
+        while proc.poll() is None:
+            if cancel_event and cancel_event.is_set():
+                _kill_process_tree(proc)
+                raise YouTubeError("Cancelled by user.", "cancelled")
+            now = time.monotonic()
+            if not started_download.is_set() and now > extract_deadline:
+                _kill_process_tree(proc)
+                raise YouTubeError(f"yt-dlp did not start the media download within {EXTRACT_TIMEOUT}s.", "timeout")
+            if started_download.is_set() and now - last_activity[0] > STALL_TIMEOUT:
+                _kill_process_tree(proc)
+                raise YouTubeError(f"Download made no progress for {STALL_TIMEOUT}s.", "stalled")
+            if now > total_deadline:
+                _kill_process_tree(proc)
+                raise YouTubeError(f"Video download exceeded {DOWNLOAD_TIMEOUT}s.", "timeout")
+            time.sleep(0.35)
+
+        reader.join(timeout=5)
+        if proc.returncode != 0:
+            message = " | ".join(output_lines[-12:]) or f"yt-dlp exited with code {proc.returncode}"
+            category = classify_error(message)
+            cls = YouTubeAccessError if category in {"forbidden", "rate_limited", "verification_required"} else YouTubeError
+            raise cls(message[-1500:], category)
+
+        info: dict = {}
+        info_candidates = list(root_dir.glob("*.info.json"))
+        if info_candidates:
+            try:
+                info = json.loads(max(info_candidates, key=lambda p: p.stat().st_mtime).read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                info = {}
+        media = _find_media(root_dir, info)
+        if media is None:
+            raise YouTubeError("yt-dlp finished but no video file was produced.", "missing_output")
+        info.setdefault("webpage_url", url)
+        return media, info
     except Exception:
-        return {"title": "", "author": "", "thumbnail_url": ""}
+        if proc.poll() is None:
+            _kill_process_tree(proc)
+        raise
 
 
-def render_progress_bar(pct: float, width: int = 10) -> str:
-    """Render a compact Unicode progress bar like '██████░░░░ 60%'."""
-    clamped = max(0.0, min(100.0, float(pct)))
-    filled = int(round((clamped / 100.0) * width))
-    return ("█" * filled) + ("░" * (width - filled)) + f" {clamped:.0f}%"
+def render_progress_bar(percent: float, width: int = 10) -> str:
+    value = max(0.0, min(100.0, float(percent)))
+    filled = int(round((value / 100.0) * width))
+    return ("█" * filled) + ("░" * (width - filled)) + f" {value:.0f}%"
