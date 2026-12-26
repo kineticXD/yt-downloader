@@ -1,4 +1,10 @@
-"""Private, playlist-only Telegram downloader for a small Render instance."""
+"""Ultra-lightweight visual YouTube Telegram Bot built for Render 512MB free tier.
+
+Just paste any YouTube video, Short, or playlist link — a sleek interactive menu pops up.
+- Single kurigram bot client (workers=2, max_concurrent_transmissions=2, in_memory=True)
+- Tiny stdlib HTTP /health endpoint supporting BOTH GET and HEAD (for cron-job.org)
+- Instant cookie-free oEmbed preview cards + progress bars (~55MB idle RAM)
+"""
 from __future__ import annotations
 
 import asyncio
@@ -7,914 +13,944 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any
 
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ParseMode
-from pyrogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from pyrogram.types import (
+    BotCommand,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 import yt_engine
 
 logging.basicConfig(
-    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     stream=sys.stdout,
 )
 logging.getLogger("pyrogram").setLevel(logging.WARNING)
-logger = logging.getLogger("yt_playlist_bot")
+logger = logging.getLogger("ytbot")
 
 API_ID = int(os.environ.get("API_ID", "0") or 0)
 API_HASH = os.environ.get("API_HASH", "").strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)
 ALLOWED_IDS: set[int] = {OWNER_ID} if OWNER_ID else set()
-for raw_id in os.environ.get("ALLOWED_USER_IDS", "").split(","):
-    if raw_id.strip().isdigit():
-        ALLOWED_IDS.add(int(raw_id.strip()))
+for _raw in os.environ.get("ALLOWED_USER_IDS", "").split(","):
+    if _raw.strip().isdigit():
+        ALLOWED_IDS.add(int(_raw.strip()))
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", "/tmp/yt-playlist-bot-data"))
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-TARGET_FILE = DATA_DIR / "targets.json"
-CHECKPOINT_FILE = DATA_DIR / "playlist_resume.json"
-ITEM_PAUSE = max(0.0, float(os.environ.get("ITEM_PAUSE_SECONDS", "5") or 3))
+DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
+TARGET_FILE = DATA_DIR / "target.json"
 
 BOT_STATE = "starting"
 STARTED_AT = time.monotonic()
-DOWNLOAD_LOCK = asyncio.Lock()
-CANCEL_EVENTS: dict[int, asyncio.Event] = {}
-PENDING_PLAYLISTS: dict[str, dict[str, Any]] = {}
-WAITING_RANGE: dict[int, str] = {}
-PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
+_DOWNLOAD_LOCK = asyncio.Lock()
+_CANCEL_EVENTS: dict[int, asyncio.Event] = {}
+_PENDING_VIDEOS: dict[str, tuple[int, str, dict]] = {}
+_PENDING_PLAYLISTS: dict[str, dict] = {}
+_WAITING_RANGE: dict[int, str] = {}  # uid -> playlist token
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
 
 
-def _auth_filter():
-    async def check(_filter, _client, update) -> bool:
-        user = getattr(update, "from_user", None)
-        return bool(user and int(user.id) in ALLOWED_IDS)
-
-    return filters.create(check)
-
-
-def _remember_playlist(user_id: int, url: str) -> str:
-    import secrets
-
+def _remember_video(uid: int, url: str, meta: dict) -> str:
     token = secrets.token_hex(4)
-    PENDING_PLAYLISTS[token] = {"uid": user_id, "url": url, "quality": "480p"}
-    while len(PENDING_PLAYLISTS) > 100:
-        PENDING_PLAYLISTS.pop(next(iter(PENDING_PLAYLISTS)))
+    _PENDING_VIDEOS[token] = (uid, url, meta)
+    if len(_PENDING_VIDEOS) > 120:
+        _PENDING_VIDEOS.pop(next(iter(_PENDING_VIDEOS)))
     return token
 
 
-def _load_json(path: Path, fallback: Any) -> Any:
+def _remember_playlist(uid: int, url: str, meta: dict) -> str:
+    token = secrets.token_hex(4)
+    _PENDING_PLAYLISTS[token] = {"uid": uid, "url": url, "meta": meta, "quality": "720p"}
+    if len(_PENDING_PLAYLISTS) > 80:
+        _PENDING_PLAYLISTS.pop(next(iter(_PENDING_PLAYLISTS)))
+    return token
+
+
+def _load_targets() -> dict[str, dict]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError):
-        return fallback
+        return json.loads(TARGET_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
 
-def _atomic_json_write(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_name(path.name + ".tmp")
-    temp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temp_path, path)
+def _save_targets(data: dict[str, dict]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    TARGET_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def _load_targets() -> dict[str, dict[str, Any]]:
-    value = _load_json(TARGET_FILE, {})
-    return value if isinstance(value, dict) else {}
+def _get_dest(message: Message, uid: int) -> tuple[int, int | None]:
+    t = _load_targets().get(str(uid))
+    if t and t.get("chat_id"):
+        return int(t["chat_id"]), t.get("thread_id")
+    return message.chat.id, getattr(message, "message_thread_id", None)
 
 
-def _save_targets(value: dict[str, dict[str, Any]]) -> None:
-    _atomic_json_write(TARGET_FILE, value)
-
-
-def _get_destination(message: Message, user_id: int) -> tuple[int, int | None]:
-    target = _load_targets().get(str(user_id))
-    if target and target.get("chat_id"):
-        thread = target.get("thread_id")
-        return int(target["chat_id"]), int(thread) if thread else None
-    thread_id = getattr(message, "message_thread_id", None)
-    return int(message.chat.id), int(thread_id) if thread_id else None
-
-
-def _destination_label(user_id: int) -> str:
-    target = _load_targets().get(str(user_id))
-    if not target:
-        return "This chat"
-    label = str(target.get("title") or target.get("chat_id") or "Saved destination")
-    if target.get("thread_id"):
-        label += f" • Topic {target['thread_id']}"
+def _dest_label(uid: int) -> str:
+    t = _load_targets().get(str(uid))
+    if not t:
+        return "This chat (DM)"
+    label = str(t.get("title") or t.get("chat_id"))
+    if t.get("thread_id"):
+        label += f" • Topic {t['thread_id']}"
     return label
 
 
-class HealthHandler(BaseHTTPRequestHandler):
-    def _respond(self, head_only: bool) -> None:
-        path = self.path.split("?", 1)[0]
-        if path not in {"/", "/health", "/ping", "/ready"}:
+def _auth_filter():
+    async def _check(_, __, obj) -> bool:
+        user = getattr(obj, "from_user", None)
+        if not user:
+            return False
+        if not ALLOWED_IDS:
+            return True
+        return int(user.id) in ALLOWED_IDS
+
+    return filters.create(_check)
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def _send(self, head_only: bool = False) -> None:
+        if self.path.split("?", 1)[0] in {"/", "/health", "/ping", "/ready"}:
+            body = json.dumps({
+                "ok": True,
+                "service": "yt-studio-bot",
+                "state": BOT_STATE,
+                "uptime_s": int(time.monotonic() - STARTED_AT),
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+        else:
             self.send_response(404)
             self.end_headers()
-            return
-        body = json.dumps({
-            "ok": True,
-            "service": "playlist-only-telegram-bot",
-            "state": BOT_STATE,
-            "uptime_seconds": int(time.monotonic() - STARTED_AT),
-        }).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if not head_only:
-            self.wfile.write(body)
 
-    def do_GET(self) -> None:  # noqa: N802
-        self._respond(False)
+    def do_GET(self) -> None:
+        self._send(head_only=False)
 
-    def do_HEAD(self) -> None:  # noqa: N802
-        self._respond(True)
+    def do_HEAD(self) -> None:
+        self._send(head_only=True)
 
-    def log_message(self, _format: str, *_args) -> None:  # noqa: A003
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
         return
 
 
 def _start_health_server() -> None:
     port = int(os.environ.get("PORT", "10000") or 10000)
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-    logger.info("Health endpoint listening on port %s", port)
-    server.serve_forever(poll_interval=1)
+    server = HTTPServer(("0.0.0.0", port), _HealthHandler)
+    logger.info("Health server listening on port %s (GET/HEAD /health)", port)
+    server.serve_forever()
 
 
-async def _safe_edit(message: Message, text: str, markup=None) -> None:
+async def _safe_edit(msg: Message, text: str, markup=None, parse_mode=ParseMode.HTML) -> None:
     try:
-        await message.edit_text(
-            text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=markup,
-            disable_web_page_preview=True,
-        )
-    except Exception as exc:
-        logger.debug("Could not edit status message: %s", exc)
-
-
-def _cancel_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop playlist", callback_data=f"cancel:{user_id}")]])
-
-
-def _dashboard_text(user_id: int) -> str:
-    try:
-        cookie_status = "configured" if yt_engine.load_cookie_file() else "not configured"
+        kwargs = {"parse_mode": parse_mode}
+        if markup is not None:
+            kwargs["reply_markup"] = markup
+        await msg.edit_text(text, **kwargs)
     except Exception:
-        cookie_status = "invalid"
-    return (
-        "📚 <b>PLAYLIST DOWNLOADER</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send a YouTube playlist link. Choose a quality and range, then videos are "
-        "downloaded and uploaded <b>one at a time in playlist order</b>.\n\n"
-        f"🎯 <b>Destination:</b> <code>{html.escape(_destination_label(user_id))}</code>\n"
-        f"🍪 <b>Optional account cookies:</b> <code>{cookie_status}</code>\n"
-        f"📦 <b>Batch limit:</b> <code>{yt_engine.MAX_PLAYLIST_ITEMS}</code> videos\n"
-        "Use <code>/resume</code> to continue from the last saved position."
-    )
-
-
-def _dashboard_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("📊 Status", callback_data="dash:status"),
-            InlineKeyboardButton("🎯 Destination", callback_data="dash:target"),
-        ],
-        [
-            InlineKeyboardButton("🍪 Cookie status", callback_data="dash:cookies"),
-            InlineKeyboardButton("📖 Commands", callback_data="dash:help"),
-        ],
-    ])
-
-
-def _playlist_quality_text(url: str, user_id: int) -> str:
-    return (
-        "📃 <b>YouTube playlist received</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 Destination: <code>{html.escape(_destination_label(user_id))}</code>\n"
-        "Videos will be processed sequentially, with a short pause between items.\n\n"
-        "<b>Step 1:</b> Choose video quality."
-    )
-
-
-def _playlist_quality_keyboard(token: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("480p (recommended)", callback_data=f"plq:{token}:480p"),
-            InlineKeyboardButton("720p", callback_data=f"plq:{token}:720p"),
-        ],
-        [
-            InlineKeyboardButton("Best ≤720p", callback_data=f"plq:{token}:best"),
-            InlineKeyboardButton("Cancel", callback_data=f"plq:{token}:cancel"),
-        ],
-    ])
-
-
-def _playlist_range_keyboard(token: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"⬇️ First batch (up to {yt_engine.MAX_PLAYLIST_ITEMS})", callback_data=f"plr:{token}:all")],
-        [
-            InlineKeyboardButton("1–10", callback_data=f"plr:{token}:1-10"),
-            InlineKeyboardButton("11–20", callback_data=f"plr:{token}:11-20"),
-        ],
-        [
-            InlineKeyboardButton("21–30", callback_data=f"plr:{token}:21-30"),
-            InlineKeyboardButton("31–50", callback_data=f"plr:{token}:31-50"),
-        ],
-        [
-            InlineKeyboardButton("1–5 (test)", callback_data=f"plr:{token}:1-5"),
-            InlineKeyboardButton("Back", callback_data=f"plr:{token}:back"),
-        ],
-        [InlineKeyboardButton("Cancel", callback_data=f"plr:{token}:cancel")],
-    ])
-
-
-def _resume_instruction(url: str, quality: str, position: int, end_position: int) -> str:
-    command = f"/pl {url} {quality} {position}-{end_position}"
-    return f"\n\n<code>{html.escape(command[:1800])}</code>"
-
-
-def _progress_card(
-    position: int, end_position: int, title: str, raw_state: str, elapsed: int,
-    url: str, quality: str,
-) -> str:
-    match = PERCENT_RE.search(raw_state or "")
-    progress = f"\n<code>{yt_engine.render_progress_bar(float(match.group(1)))}</code>" if match else ""
-    return (
-        f"⏬ <b>Video {position}/{end_position}</b>\n"
-        f"{html.escape(title[:100])}{progress}\n"
-        f"<i>{html.escape((raw_state or 'Preparing…')[:110])} • {elapsed}s</i>"
-        f"\n<i>Restart command if Render resets:</i>"
-        f"{_resume_instruction(url, quality, position, end_position)}"
-    )
-
-
-def _write_checkpoint(
-    url: str,
-    quality: str,
-    title: str,
-    total: int,
-    next_index: int,
-    end_index: int,
-) -> None:
-    _atomic_json_write(CHECKPOINT_FILE, {
-        "url": url,
-        "quality": quality,
-        "title": title,
-        "total": total,
-        "next_index": next_index,
-        "end_index": end_index,
-        "updated_at": int(time.time()),
-    })
-
-
-def _read_checkpoint() -> dict[str, Any] | None:
-    value = _load_json(CHECKPOINT_FILE, None)
-    if not isinstance(value, dict) or not value.get("url"):
-        return None
-    try:
-        value["next_index"] = int(value["next_index"])
-        value["end_index"] = int(value["end_index"])
-        value["quality"] = str(value.get("quality") or "480p")
-        if value["next_index"] > value["end_index"]:
-            return None
-        return value
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
-def _remove_checkpoint() -> None:
-    try:
-        CHECKPOINT_FILE.unlink()
-    except FileNotFoundError:
         pass
 
 
-async def _upload_video(
+def _cancel_kb(uid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop / Cancel", callback_data=f"cancel:{uid}")]])
+
+
+def _dashboard_text(uid: int) -> str:
+    try:
+        ck = "Loaded ✅" if yt_engine.load_cookie_file() else "Not set ⚠️"
+    except Exception:
+        ck = "Invalid ❌"
+    return (
+        "✨ <b>YOUTUBE STUDIO BOT</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "<b>No commands needed!</b> Just paste any YouTube video, Short, or playlist link here "
+        "and an interactive download menu will pop up instantly.\n\n"
+        f"🎯 <b>Destination:</b> <code>{html.escape(_dest_label(uid))}</code>\n"
+        f"🍪 <b>Cookies:</b> {ck}\n"
+        f"⚙️ <b>Engine:</b> Low-RAM Render Mode (2 GB max upload)"
+    )
+
+
+def _dashboard_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📊 Live Status", callback_data="dash:status"),
+            InlineKeyboardButton("🎯 Destination", callback_data="dash:target"),
+        ],
+        [
+            InlineKeyboardButton("🍪 Cookie Setup", callback_data="dash:cookies"),
+            InlineKeyboardButton("📖 Tips & Commands", callback_data="dash:tips"),
+        ],
+    ])
+
+
+def _video_menu_text(url: str, meta: dict, uid: int) -> str:
+    title = meta.get("title") or "YouTube Video"
+    author = meta.get("author") or ""
+    lines = [
+        f"🎬 <b>{html.escape(title[:120])}</b>",
+    ]
+    if author:
+        lines.append(f"👤 <i>{html.escape(author[:80])}</i>")
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"🎯 Target: <code>{html.escape(_dest_label(uid))}</code>",
+        "Choose a quality or action below:",
+    ])
+    return "\n".join(lines)
+
+
+def _video_menu_kb(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🎬 Best", callback_data=f"vid:{token}:best"),
+            InlineKeyboardButton("📺 1080p", callback_data=f"vid:{token}:1080p"),
+            InlineKeyboardButton("🎞 720p", callback_data=f"vid:{token}:720p"),
+        ],
+        [
+            InlineKeyboardButton("📱 480p", callback_data=f"vid:{token}:480p"),
+            InlineKeyboardButton("💾 360p", callback_data=f"vid:{token}:360p"),
+            InlineKeyboardButton("🎵 MP3", callback_data=f"vid:{token}:audio"),
+        ],
+        [
+            InlineKeyboardButton("📝 Subs (.srt + .txt)", callback_data=f"vid:{token}:subs"),
+            InlineKeyboardButton("📄 Caption Only", callback_data=f"vid:{token}:cap"),
+        ],
+        [InlineKeyboardButton("❌ Cancel", callback_data=f"vid:{token}:cancel")],
+    ])
+
+
+def _playlist_quality_text(url: str, meta: dict, uid: int) -> str:
+    title = meta.get("title") or "YouTube Playlist"
+    author = meta.get("author") or ""
+    lines = [
+        f"📃 <b>{html.escape(title[:120])}</b>",
+    ]
+    if author:
+        lines.append(f"👤 <i>{html.escape(author[:80])}</i>")
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"🎯 Target: <code>{html.escape(_dest_label(uid))}</code>",
+        "Downloads <b>one by one in order</b> with YouTube's own captions.\n",
+        "<b>Step 1 of 2:</b> Pick playlist quality:",
+    ])
+    return "\n".join(lines)
+
+
+def _playlist_quality_kb(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📺 1080p", callback_data=f"plq:{token}:1080p"),
+            InlineKeyboardButton("🎞 720p", callback_data=f"plq:{token}:720p"),
+        ],
+        [
+            InlineKeyboardButton("📱 480p", callback_data=f"plq:{token}:480p"),
+            InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"plq:{token}:audio"),
+        ],
+        [InlineKeyboardButton("❌ Cancel", callback_data=f"plq:{token}:cancel")],
+    ])
+
+
+def _playlist_range_kb(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬇️ Download ALL Videos", callback_data=f"plr:{token}:all")],
+        [
+            InlineKeyboardButton("1 – 10", callback_data=f"plr:{token}:1-10"),
+            InlineKeyboardButton("11 – 20", callback_data=f"plr:{token}:11-20"),
+            InlineKeyboardButton("21 – 30", callback_data=f"plr:{token}:21-30"),
+        ],
+        [
+            InlineKeyboardButton("1 – 5 (Test)", callback_data=f"plr:{token}:1-5"),
+            InlineKeyboardButton("31 – 50", callback_data=f"plr:{token}:31-50"),
+        ],
+        [
+            InlineKeyboardButton("⬅️ Back", callback_data=f"plr:{token}:back"),
+            InlineKeyboardButton("❌ Cancel", callback_data=f"plr:{token}:cancel"),
+        ],
+    ])
+
+
+async def _show_link_menu(message: Message, uid: int, url: str) -> None:
+    meta = await asyncio.to_thread(yt_engine.fetch_oembed_preview, url)
+    if yt_engine.is_playlist_url(url):
+        token = _remember_playlist(uid, url, meta)
+        await message.reply_text(
+            _playlist_quality_text(url, meta, uid),
+            reply_markup=_playlist_quality_kb(token),
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        token = _remember_video(uid, url, meta)
+        await message.reply_text(
+            _video_menu_text(url, meta, uid),
+            reply_markup=_video_menu_kb(token),
+            parse_mode=ParseMode.HTML,
+        )
+
+
+def _format_dl_status(label: str, raw_state: str, elapsed: int) -> str:
+    m = _PERCENT_RE.search(raw_state or "")
+    bar = f"\n<code>{yt_engine.render_progress_bar(float(m.group(1)))}</code>" if m else ""
+    return (
+        f"⏬ <b>{html.escape(label)}</b>{bar}\n"
+        f"<i>{html.escape(raw_state[:90])} • {elapsed}s</i>"
+    )
+
+
+async def _upload_one(
     client: Client,
-    destination_chat: int,
+    chat_id: int,
     thread_id: int | None,
-    media_path: Path,
+    file_path: Path,
     info: dict,
-    caption: str,
-    status_message: Message,
-    position: int,
-    end_position: int,
-    user_id: int,
-    playlist_url: str,
     quality: str,
+    caption: str,
+    thumb_path: str | None,
+    status_msg: Message,
+    prefix: str = "",
 ) -> None:
     last_edit = [0.0]
 
-    async def upload_progress(current: int, total: int, *_args) -> None:
+    async def _progress(current: int, total: int) -> None:
         now = time.monotonic()
-        if total <= 0 or (now - last_edit[0] < 4 and current < total):
+        if total <= 0 or (now - last_edit[0] < 3.5 and current < total):
             return
         last_edit[0] = now
-        pct = current * 100.0 / total
+        pct = (current / total) * 100.0
+        bar = yt_engine.render_progress_bar(pct)
         await _safe_edit(
-            status_message,
-            f"⬆️ <b>Uploading video {position}/{end_position}</b>\n"
-            f"<code>{yt_engine.render_progress_bar(pct)}</code>\n"
-            f"<i>{current / 1048576:.1f} / {total / 1048576:.1f} MB</i>"
-            f"\n<i>Restart command:</i>"
-            f"{_resume_instruction(playlist_url, quality, position, end_position)}",
-            markup=_cancel_keyboard(user_id),
+            status_msg,
+            f"⬆️ <b>{html.escape(prefix)}Uploading to Telegram</b>\n"
+            f"<code>{bar}</code>\n"
+            f"<i>{current / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB</i>",
         )
 
+    title = str(info.get("title") or file_path.stem)
+    duration = int(info.get("duration") or 0)
     common = {
-        "chat_id": destination_chat,
+        "chat_id": chat_id,
         "caption": caption[:1024],
         "parse_mode": ParseMode.DISABLED,
         "message_thread_id": thread_id,
-        "progress": upload_progress,
+        "progress": _progress,
     }
-    if media_path.suffix.lower() == ".mp4":
-        await client.send_video(
-            video=str(media_path),
-            duration=max(0, int(info.get("duration") or 0)),
-            supports_streaming=True,
-            **common,
+    if thumb_path:
+        common["thumb"] = thumb_path
+
+    suffix = file_path.suffix.lower()
+    try:
+        if quality == "audio" or suffix in {".mp3", ".m4a", ".opus"}:
+            await client.send_audio(audio=str(file_path), title=title[:64], duration=duration, **common)
+        elif suffix == ".mp4":
+            w = int(info.get("width") or 0)
+            h = int(info.get("height") or 0)
+            dims = {"width": w, "height": h} if (w > 0 and h > 0) else {}
+            await client.send_video(
+                video=str(file_path), duration=duration, supports_streaming=True, **dims, **common
+            )
+        else:
+            await client.send_document(document=str(file_path), **common)
+    except TypeError:
+        common.pop("thumb", None)
+        if quality == "audio" or suffix in {".mp3", ".m4a", ".opus"}:
+            await client.send_audio(audio=str(file_path), title=title[:64], duration=duration, **common)
+        elif suffix == ".mp4":
+            await client.send_video(video=str(file_path), duration=duration, supports_streaming=True, **common)
+        else:
+            await client.send_document(document=str(file_path), **common)
+
+
+async def _run_subs(client: Client, message: Message, uid: int, url: str, lang: str = "en", status_msg: Message | None = None) -> None:
+    status = status_msg or await message.reply_text(f"⏳ Fetching <b>{html.escape(lang)}</b> subtitles...", parse_mode=ParseMode.HTML)
+    tmp = Path(tempfile.mkdtemp(prefix="ytsubs-", dir="/tmp"))
+    try:
+        cookie_path = yt_engine.load_cookie_file()
+        title, srt_path, txt_path = await asyncio.to_thread(
+            yt_engine.download_subtitles_sync, url, lang, tmp, cookie_path
         )
-    else:
-        await client.send_document(document=str(media_path), **common)
+        dest_chat, thread_id = _get_dest(message, uid)
+        await client.send_document(
+            chat_id=dest_chat, message_thread_id=thread_id,
+            document=str(srt_path), caption=f"📝 Subtitles (.srt): {title[:180]}",
+        )
+        await client.send_document(
+            chat_id=dest_chat, message_thread_id=thread_id,
+            document=str(txt_path), caption=f"📄 Clean Transcript (.txt): {title[:180]}",
+        )
+        await _safe_edit(status, f"✅ <b>Subtitles ready!</b>\nSent <code>.srt</code> and <code>.txt</code> for <i>{html.escape(title[:120])}</i>")
+    except Exception as exc:
+        await _safe_edit(status, f"❌ <b>Could not fetch subtitles:</b>\n<code>{html.escape(str(exc)[:450])}</code>")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def _run_single(
+    client: Client,
+    message: Message,
+    uid: int,
+    url: str,
+    quality: str,
+    status_msg: Message | None = None,
+) -> None:
+    if _DOWNLOAD_LOCK.locked():
+        txt = "⏳ Another download is already running. Try again when it finishes."
+        if status_msg:
+            await _safe_edit(status_msg, txt)
+        else:
+            await message.reply_text(txt)
+        return
+
+    dest_chat, thread_id = _get_dest(message, uid)
+    cancel_ev = asyncio.Event()
+    _CANCEL_EVENTS[uid] = cancel_ev
+    status = status_msg or await message.reply_text("🔎 <b>Preparing download...</b>", reply_markup=_cancel_kb(uid), parse_mode=ParseMode.HTML)
+    temp_root = Path(tempfile.mkdtemp(prefix="ytbot-", dir="/tmp"))
+    state = {"text": "Starting yt-dlp..."}
+    started = time.monotonic()
+
+    try:
+        cookie_path = yt_engine.load_cookie_file()
+        async with _DOWNLOAD_LOCK:
+            task = asyncio.create_task(
+                asyncio.to_thread(yt_engine.download_media_sync, url, quality, temp_root, cookie_path, state, cancel_ev)
+            )
+            last = ""
+            while not task.done():
+                await asyncio.sleep(3)
+                elapsed = int(time.monotonic() - started)
+                card = _format_dl_status(f"Downloading ({quality})", state.get("text", ""), elapsed)
+                if card != last:
+                    last = card
+                    await _safe_edit(status, card, markup=_cancel_kb(uid))
+            downloaded, info = await task
+
+        caption = yt_engine.build_youtube_caption(info)
+        thumb = yt_engine.prepare_thumbnail(downloaded.parent)
+        await _upload_one(client, dest_chat, thread_id, downloaded, info, quality, caption, thumb, status)
+        size_mb = downloaded.stat().st_size / (1024 * 1024)
+        title = str(info.get("title") or downloaded.stem)
+        await _safe_edit(
+            status,
+            f"✅ <b>Upload complete!</b>\n"
+            f"🎬 {html.escape(title[:140])}\n"
+            f"📦 <code>{size_mb:.1f} MB</code> • Quality: <code>{quality}</code>",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Single download failed")
+        await _safe_edit(status, f"❌ <b>Download failed</b>\n<code>{html.escape(str(exc)[:550])}</code>")
+    finally:
+        _CANCEL_EVENTS.pop(uid, None)
+        shutil.rmtree(temp_root, ignore_errors=True)
 
 
 async def _run_playlist(
     client: Client,
     message: Message,
-    user_id: int,
+    uid: int,
     url: str,
     quality: str,
     range_spec: str,
-    status_message: Message | None = None,
+    status_msg: Message | None = None,
 ) -> None:
-    if DOWNLOAD_LOCK.locked():
-        text = "⏳ Another playlist is already running. Please wait for it to finish."
-        if status_message:
-            await _safe_edit(status_message, text)
+    if _DOWNLOAD_LOCK.locked():
+        txt = "⏳ Another download is already running. Try again when it finishes."
+        if status_msg:
+            await _safe_edit(status_msg, txt)
         else:
-            await message.reply_text(text)
+            await message.reply_text(txt)
         return
 
-    await DOWNLOAD_LOCK.acquire()
-    destination_chat, thread_id = int(message.chat.id), None
-    cancel_event = asyncio.Event()
-    CANCEL_EVENTS[user_id] = cancel_event
-    status = status_message
+    dest_chat, thread_id = _get_dest(message, uid)
+    cancel_ev = asyncio.Event()
+    _CANCEL_EVENTS[uid] = cancel_ev
+    status = status_msg or await message.reply_text("🔎 <b>Scanning playlist...</b>", reply_markup=_cancel_kb(uid), parse_mode=ParseMode.HTML)
+
     uploaded = 0
-    skipped: list[str] = []
-    current_position = 1
-    selected_end = 1
-    playlist_title = "YouTube Playlist"
-    entries: list[dict[str, str]] = []
-    checkpoint_active = False
-
+    failed: list[str] = []
+    bot_blocks = 0
     try:
-        destination_chat, thread_id = _get_destination(message, user_id)
-        if status is None:
-            status = await message.reply_text(
-                "🔎 Scanning playlist…",
-                reply_markup=_cancel_keyboard(user_id),
-            )
         cookie_path = yt_engine.load_cookie_file()
-        await _safe_edit(status, "🔎 <b>Reading playlist entries…</b>", markup=_cancel_keyboard(user_id))
-        playlist_title, entries = await asyncio.to_thread(
-            yt_engine.extract_playlist_sync, url, cookie_path, cancel_event
-        )
-        total = len(entries)
-        start_index, selected_end = yt_engine.parse_playlist_range(range_spec, total)
-        if not range_spec.strip():
-            selected_end = min(selected_end, start_index + yt_engine.MAX_PLAYLIST_ITEMS - 1)
-        elif selected_end - start_index + 1 > yt_engine.MAX_PLAYLIST_ITEMS:
-            raise ValueError(
-                f"This deployment processes at most {yt_engine.MAX_PLAYLIST_ITEMS} videos per batch. "
-                f"Choose a smaller range, for example {start_index}-{start_index + yt_engine.MAX_PLAYLIST_ITEMS - 1}."
+        async with _DOWNLOAD_LOCK:
+            pl_title, entries = await asyncio.to_thread(
+                yt_engine.extract_playlist_sync, url, cookie_path, cancel_ev
             )
-        selected = entries[start_index - 1:selected_end]
-
-        current_position = start_index
-        _write_checkpoint(url, quality, playlist_title, total, current_position, selected_end)
-        checkpoint_active = True
-        await _safe_edit(
-            status,
-            f"📃 <b>{html.escape(playlist_title[:100])}</b>\n"
-            f"Queue: <code>{start_index}–{selected_end}</code> of <code>{total}</code>\n"
-            f"Quality: <code>{html.escape(quality)}</code> • Sequential mode",
-            markup=_cancel_keyboard(user_id),
-        )
-
-        for position, entry in enumerate(selected, start=start_index):
-            current_position = position
-            if cancel_event.is_set():
-                await _safe_edit(
-                    status,
-                    f"🛑 <b>Stopped by you.</b>\nUploaded this run: <code>{uploaded}</code>\n"
-                    f"Resume from: <code>{position}</code> using <code>/resume</code>."
-                    f"{_resume_instruction(url, quality, position, selected_end)}",
+            total = len(entries)
+            start_i, end_i = yt_engine.parse_playlist_range(range_spec, total)
+            selected = entries[start_i - 1 : end_i]
+            if len(selected) > yt_engine.MAX_PLAYLIST_ITEMS:
+                raise ValueError(
+                    f"Range has {len(selected)} videos (max {yt_engine.MAX_PLAYLIST_ITEMS} per run). "
+                    f"Pick a smaller range like 1-{yt_engine.MAX_PLAYLIST_ITEMS}."
                 )
-                return
 
-            video_dir = Path(tempfile.mkdtemp(prefix="ytpl-item-", dir="/tmp"))
-            state = {"text": "Starting yt-dlp…"}
-            video_started = time.monotonic()
-            try:
-                task = asyncio.create_task(asyncio.to_thread(
-                    yt_engine.download_media_sync,
-                    entry["url"], quality, video_dir, cookie_path, state, cancel_event,
-                ))
-                previous_card = ""
-                while not task.done():
-                    await asyncio.sleep(3)
-                    elapsed = int(time.monotonic() - video_started)
-                    card = _progress_card(
-                        position, selected_end, entry.get("title") or "Video", state.get("text", ""), elapsed,
-                        url, quality,
-                    )
-                    if card != previous_card:
-                        previous_card = card
-                        await _safe_edit(status, card, markup=_cancel_keyboard(user_id))
-                media_path, info = await task
-                info.setdefault("webpage_url", entry["url"])
-                caption = yt_engine.build_youtube_caption(info, index=position, total=total)
-            except yt_engine.YouTubeAccessError as exc:
-                _write_checkpoint(url, quality, playlist_title, total, position, selected_end)
-                checkpoint_active = True
-                logger.warning("Stopping playlist at item %s due to %s: %s", position, exc.category, exc)
-                explanation = {
-                    "forbidden": "YouTube returned HTTP 403 for this cloud request.",
-                    "rate_limited": "YouTube returned HTTP 429 (rate limiting).",
-                    "verification_required": "YouTube requires an additional sign-in or verification step.",
-                }.get(exc.category, "The source refused this request.")
-                await _safe_edit(
-                    status,
-                    f"⚠️ <b>Playlist paused at video {position}</b>\n"
-                    f"{html.escape(explanation)}\n\n"
-                    f"Uploaded this run: <code>{uploaded}</code>\n"
-                    f"Checkpoint saved. Try <code>/resume</code> later if access becomes available.\n"
-                    f"<i>Manual restart command:</i>"
-                    f"{_resume_instruction(url, quality, position, selected_end)}\n"
-                    f"The bot will not rotate proxies or repeatedly retry a blocked request.",
-                )
-                return
-            except Exception as exc:
-                if cancel_event.is_set():
-                    _write_checkpoint(url, quality, playlist_title, total, position, selected_end)
-                    checkpoint_active = True
-                    await _safe_edit(
-                        status,
-                        f"🛑 <b>Cancelled.</b> Resume position: <code>{position}</code>."
-                        f"{_resume_instruction(url, quality, position, selected_end)}",
-                    )
-                    return
-                category = getattr(exc, "category", "other")
-                message_text = str(exc)
-                logger.warning("Playlist item %s failed (%s): %s", position, category, message_text[:500])
-                skipped.append(f"#{position} {entry.get('title', 'Untitled')[:36]}")
-                # A single unavailable entry can be skipped, but do not keep burning
-                # resources after multiple consecutive extraction failures.
-                if category in {"timeout", "stalled", "runtime"}:
-                    _write_checkpoint(url, quality, playlist_title, total, position, selected_end)
-                    checkpoint_active = True
-                    await _safe_edit(
-                        status,
-                        f"⚠️ <b>Playlist paused at video {position}</b>\n"
-                        f"{html.escape(message_text[-450:])}\n"
-                        f"Uploaded: <code>{uploaded}</code> • Skipped: <code>{len(skipped)}</code>\n"
-                        f"Resume with <code>/resume</code> or use this command after a reset:"
-                        f"{_resume_instruction(url, quality, position, selected_end)}",
-                    )
-                    return
-                _write_checkpoint(url, quality, playlist_title, total, position + 1, selected_end)
-                current_position = position + 1
-                if ITEM_PAUSE and position < selected_end:
-                    await asyncio.sleep(ITEM_PAUSE)
-                continue
-            else:
-                try:
-                    await _upload_video(
-                        client,
-                        destination_chat,
-                        thread_id,
-                        media_path,
-                        info,
-                        caption,
-                        status,
-                        position,
-                        selected_end,
-                        user_id,
-                        url,
-                        quality,
-                    )
-                except Exception as upload_exc:
-                    _write_checkpoint(url, quality, playlist_title, total, position, selected_end)
-                    checkpoint_active = True
-                    logger.exception("Telegram upload failed at playlist position %s", position)
-                    await _safe_edit(
-                        status,
-                        f"⚠️ <b>Telegram upload failed at video {position}</b>\n"
-                        f"<code>{html.escape(str(upload_exc)[:400])}</code>\n"
-                        f"Checkpoint saved. Use <code>/resume</code> to retry this video.",
-                    )
-                    return
-
-                uploaded += 1
-                current_position = position + 1
-                _write_checkpoint(url, quality, playlist_title, total, current_position, selected_end)
-                checkpoint_active = current_position <= selected_end
-                if current_position <= selected_end:
-                    await _safe_edit(
-                        status,
-                        f"✅ <b>Uploaded video {position}/{selected_end}</b>\n"
-                        f"Next position: <code>{current_position}</code>.\n"
-                        f"<i>Use this command if Render restarts:</i>"
-                        f"{_resume_instruction(url, quality, current_position, selected_end)}",
-                        markup=_cancel_keyboard(user_id),
-                    )
-                else:
-                    await _safe_edit(
-                        status,
-                        f"✅ <b>Batch uploaded through video {position}/{total}</b>.\n"
-                        f"Next range begins at <code>{selected_end + 1}</code> if the playlist has more videos.",
-                    )
-            finally:
-                shutil.rmtree(video_dir, ignore_errors=True)
-
-            if ITEM_PAUSE and position < selected_end:
-                await asyncio.sleep(ITEM_PAUSE)
-
-        _remove_checkpoint()
-        checkpoint_active = False
-        summary = (
-            f"✅ <b>Batch finished</b>\n"
-            f"📃 {html.escape(playlist_title[:100])}\n"
-            f"Uploaded: <code>{uploaded}</code> • Skipped: <code>{len(skipped)}</code>\n"
-            f"Processed range: <code>{start_index}–{selected_end}</code> of <code>{total}</code>"
-        )
-        if skipped:
-            summary += "\nSkipped: " + html.escape(", ".join(skipped[:12]))
-        if selected_end < total:
-            summary += f"\nNext range begins at <code>{selected_end + 1}</code>."
-        await _safe_edit(status, summary)
-    except Exception as exc:
-        logger.exception("Playlist job failed")
-        if checkpoint_active and entries and current_position <= selected_end:
-            try:
-                _write_checkpoint(url, quality, playlist_title, len(entries), current_position, selected_end)
-            except Exception:
-                pass
-        if status is not None:
             await _safe_edit(
                 status,
-                f"❌ <b>Playlist failed</b>\n<code>{html.escape(str(exc)[:700])}</code>" +
-                (f"\nCheckpoint retained. Use <code>/resume</code>." if checkpoint_active else ""),
+                f"📃 <b>{html.escape(pl_title[:80])}</b>\n"
+                f"Queue: <code>#{start_i}–#{end_i}</code> of <code>{total}</code> • Quality: <code>{quality}</code>",
+                markup=_cancel_kb(uid),
             )
+
+            for pos, entry in enumerate(selected, start=start_i):
+                if cancel_ev.is_set():
+                    await _safe_edit(
+                        status,
+                        f"🛑 <b>Playlist stopped</b>\nUploaded: <code>{uploaded}</code> • Failed: <code>{len(failed)}</code>",
+                    )
+                    return
+
+                item_root = Path(tempfile.mkdtemp(prefix="ytbot-pl-", dir="/tmp"))
+                state = {"text": f"Starting {entry['title'][:40]}..."}
+                item_started = time.monotonic()
+                try:
+                    task = asyncio.create_task(
+                        asyncio.to_thread(
+                            yt_engine.download_media_sync,
+                            entry["url"], quality, item_root, cookie_path, state, cancel_ev,
+                        )
+                    )
+                    last = ""
+                    while not task.done():
+                        await asyncio.sleep(3)
+                        elapsed = int(time.monotonic() - item_started)
+                        card = _format_dl_status(
+                            f"[{pos}/{end_i}] {entry['title'][:38]}", state.get("text", ""), elapsed
+                        )
+                        if card != last or (elapsed % 12 == 0):
+                            last = card
+                            await _safe_edit(status, card, markup=_cancel_kb(uid))
+                    downloaded, info = await task
+                    info.setdefault("webpage_url", entry["url"])
+                    caption = yt_engine.build_youtube_caption(info, index=pos, total=total)
+                    thumb = yt_engine.prepare_thumbnail(downloaded.parent)
+                    await _upload_one(
+                        client, dest_chat, thread_id, downloaded, info, quality, caption, thumb, status,
+                        prefix=f"[{pos}/{end_i}] ",
+                    )
+                    uploaded += 1
+                    bot_blocks = 0
+                except Exception as item_exc:  # noqa: BLE001
+                    if cancel_ev.is_set():
+                        await _safe_edit(
+                            status,
+                            f"🛑 <b>Playlist stopped</b>\nUploaded: <code>{uploaded}</code> • Failed: <code>{len(failed)}</code>",
+                        )
+                        return
+                    msg_err = str(item_exc)
+                    logger.warning("Playlist #%s failed: %s", pos, msg_err)
+                    failed.append(f"#{pos} {entry['title'][:34]}")
+                    low_err = msg_err.lower()
+                    if any(k in low_err for k in ("bot-verification", "rotated", "private or unavailable")):
+                        bot_blocks += 1
+                        if bot_blocks >= 3:
+                            await _safe_edit(
+                                status,
+                                "⚠️ <b>Stopped early after 3 consecutive blocked/unavailable videos.</b>\n"
+                                "YouTube is returning unavailable/bot errors for this cookie or server IP. "
+                                "Try a fresh cookie in <code>YT_COOKIES_B64</code> (or test a single public video).",
+                            )
+                            return
+                    else:
+                        bot_blocks = 0
+                finally:
+                    shutil.rmtree(item_root, ignore_errors=True)
+
+        summary = (
+            f"✅ <b>Playlist complete!</b>\n"
+            f"📃 {html.escape(pl_title[:80])}\n"
+            f"Uploaded: <code>{uploaded}/{len(selected)}</code> • Failed: <code>{len(failed)}</code>"
+        )
+        if failed:
+            summary += "\nSkipped: " + html.escape(", ".join(failed[:10]))
+        await _safe_edit(status, summary)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Playlist job failed")
+        await _safe_edit(status, f"❌ <b>Playlist failed:</b>\n<code>{html.escape(str(exc)[:550])}</code>")
     finally:
-        CANCEL_EVENTS.pop(user_id, None)
-        DOWNLOAD_LOCK.release()
-
-
-async def _show_playlist_menu(message: Message, user_id: int, url: str) -> None:
-    token = _remember_playlist(user_id, url)
-    await message.reply_text(
-        _playlist_quality_text(url, user_id),
-        reply_markup=_playlist_quality_keyboard(token),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
+        _CANCEL_EVENTS.pop(uid, None)
 
 
 def _create_bot() -> Client:
-    missing = [name for name, value in {
-        "API_ID": API_ID,
-        "API_HASH": API_HASH,
-        "BOT_TOKEN": BOT_TOKEN,
-    }.items() if not value]
+    missing = [k for k, v in {"API_ID": API_ID, "API_HASH": API_HASH, "BOT_TOKEN": BOT_TOKEN}.items() if not v]
     if missing:
-        raise RuntimeError("Missing environment variables: " + ", ".join(missing))
-    if not ALLOWED_IDS:
-        raise RuntimeError("Set OWNER_ID or ALLOWED_USER_IDS. The bot is private by default.")
+        logger.error("Missing required env vars: %s", ", ".join(missing))
+        sys.exit(1)
     return Client(
-        "yt_playlist_bot",
+        "yt_render_bot",
         api_id=API_ID,
         api_hash=API_HASH,
         bot_token=BOT_TOKEN,
         in_memory=True,
         workers=2,
-        max_concurrent_transmissions=1,
+        max_concurrent_transmissions=2,
         sleep_threshold=30,
     )
 
 
 def _register_handlers(bot: Client) -> None:
-    auth = _auth_filter()
-
-    @bot.on_message(filters.command(["start", "help", "menu"]) & auth)
-    async def start_handler(_client: Client, message: Message) -> None:
+    @bot.on_message(filters.command(["start", "help", "menu"]) & _auth_filter())
+    async def _start(client: Client, message: Message):
         await message.reply_text(
             _dashboard_text(message.from_user.id),
-            reply_markup=_dashboard_keyboard(),
+            reply_markup=_dashboard_kb(),
             parse_mode=ParseMode.HTML,
         )
 
-    @bot.on_message(filters.command("status") & auth)
-    async def status_handler(_client: Client, message: Message) -> None:
+    @bot.on_message(filters.command("status") & _auth_filter())
+    async def _status(client: Client, message: Message):
         try:
             import yt_dlp
-            version = getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
+            ytdlp_v = getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
         except Exception:
-            version = "missing"
+            ytdlp_v = "missing"
         try:
-            cookies = "configured" if yt_engine.load_cookie_file() else "not configured"
-        except Exception:
-            cookies = "invalid"
-        checkpoint = _read_checkpoint()
-        checkpoint_text = f"video {checkpoint['next_index']}" if checkpoint else "none"
+            ck = "loaded ✅" if yt_engine.load_cookie_file() else "not set ⚠️"
+        except Exception as exc:
+            ck = f"invalid ({type(exc).__name__})"
+        uptime_m = int((time.monotonic() - STARTED_AT) // 60)
         await message.reply_text(
-            "📊 <b>BOT STATUS</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-            f"yt-dlp: <code>{html.escape(version)}</code>\n"
-            f"Node.js: <code>{'available' if shutil.which('node') else 'not found'}</code>\n"
-            f"FFmpeg: <code>{'available' if shutil.which('ffmpeg') else 'not found'}</code>\n"
-            f"Cookies: <code>{cookies}</code>\n"
-            f"Resume checkpoint: <code>{checkpoint_text}</code>\n"
-            f"Destination: <code>{html.escape(_destination_label(message.from_user.id))}</code>\n"
-            f"Uptime: <code>{int((time.monotonic() - STARTED_AT) // 60)} min</code>",
+            f"📊 <b>LIVE ENGINE STATUS</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"yt-dlp: <code>{ytdlp_v}</code>\n"
+            f"Node.js: <code>{'ok' if shutil.which('node') else 'missing'}</code>\n"
+            f"FFmpeg: <code>{'ok' if shutil.which('ffmpeg') else 'missing'}</code>\n"
+            f"Cookies: <code>{ck}</code>\n"
+            f"Proxy: <code>{'configured' if yt_engine.get_proxy_url() else 'off'}</code>\n"
+            f"Cobalt API: <code>{'configured' if yt_engine.get_cobalt_urls() else ('auto-discover' if yt_engine.is_cobalt_auto_discover_enabled() else 'off')}</code>\n"
+            f"Target: <code>{html.escape(_dest_label(message.from_user.id))}</code>\n"
+            f"Uptime: <code>{uptime_m} min</code>",
             parse_mode=ParseMode.HTML,
         )
 
-    @bot.on_message(filters.command("settarget") & auth)
-    async def settarget_handler(_client: Client, message: Message) -> None:
-        user_id = message.from_user.id
+    @bot.on_message(filters.command(["settarget"]) & _auth_filter())
+    async def _settarget(client: Client, message: Message):
+        uid = message.from_user.id
+        data = _load_targets()
         thread_id = getattr(message, "message_thread_id", None)
-        targets = _load_targets()
-        targets[str(user_id)] = {
-            "chat_id": int(message.chat.id),
-            "thread_id": int(thread_id) if thread_id else None,
-            "title": str(message.chat.title or message.chat.first_name or message.chat.id),
+        if thread_id == 1:
+            thread_id = None
+        data[str(uid)] = {
+            "chat_id": message.chat.id,
+            "thread_id": thread_id,
+            "title": message.chat.title or "Current chat",
         }
-        _save_targets(targets)
-        await message.reply_text(
-            f"✅ Destination saved: <b>{html.escape(targets[str(user_id)]['title'])}</b>",
-            parse_mode=ParseMode.HTML,
-        )
+        _save_targets(data)
+        await message.reply_text(f"✅ Destination saved: <b>{html.escape(message.chat.title or str(message.chat.id))}</b>", parse_mode=ParseMode.HTML)
 
-    @bot.on_message(filters.command("target") & auth)
-    async def target_handler(_client: Client, message: Message) -> None:
-        await message.reply_text(
-            f"🎯 Destination: <code>{html.escape(_destination_label(message.from_user.id))}</code>",
-            parse_mode=ParseMode.HTML,
-        )
+    @bot.on_message(filters.command(["target"]) & _auth_filter())
+    async def _target(client: Client, message: Message):
+        await message.reply_text(f"🎯 <b>Current Destination:</b>\n<code>{html.escape(_dest_label(message.from_user.id))}</code>", parse_mode=ParseMode.HTML)
 
-    @bot.on_message(filters.command("cleartarget") & auth)
-    async def cleartarget_handler(_client: Client, message: Message) -> None:
-        targets = _load_targets()
-        targets.pop(str(message.from_user.id), None)
-        _save_targets(targets)
-        await message.reply_text("✅ Destination reset to this chat.")
+    @bot.on_message(filters.command(["cleartarget"]) & _auth_filter())
+    async def _cleartarget(client: Client, message: Message):
+        data = _load_targets()
+        data.pop(str(message.from_user.id), None)
+        _save_targets(data)
+        await message.reply_text("✅ Destination reset to this chat (DM).")
 
-    @bot.on_message(filters.command("setcookies") & auth)
-    async def setcookies_handler(client: Client, message: Message) -> None:
-        if OWNER_ID and message.from_user.id != OWNER_ID:
-            await message.reply_text("Only the configured owner can change cookies.")
+    @bot.on_message(filters.command("setcookies") & _auth_filter())
+    async def _setcookies(client: Client, message: Message):
+        if OWNER_ID and message.chat.id != OWNER_ID:
+            await message.reply_text("Send cookies.txt in your private chat with the bot.")
             return
-        replied = message.reply_to_message
-        if not replied or not replied.document:
-            await message.reply_text(
-                "Reply to a Netscape-format <code>cookies.txt</code> file with <code>/setcookies</code>.",
-                parse_mode=ParseMode.HTML,
-            )
+        src = message.reply_to_message
+        if not src or not src.document:
+            await message.reply_text("Reply to a Netscape <code>cookies.txt</code> document with <code>/setcookies</code>.", parse_mode=ParseMode.HTML)
             return
-        temp_dir = Path(tempfile.mkdtemp(prefix="yt-cookie-", dir="/tmp"))
+        with tempfile.TemporaryDirectory(prefix="ytck-") as tmp:
+            path = await client.download_media(src, file_name=str(Path(tmp) / "cookies.txt"))
+            raw = Path(path).read_bytes()
         try:
-            downloaded = await client.download_media(replied, file_name=str(temp_dir / "cookies.txt"))
-            raw = Path(downloaded).read_bytes()
             yt_engine.save_cookies(raw)
             os.environ.pop("YT_COOKIES_B64", None)
-            await message.reply_text(
-                "✅ Cookie file stored in this running instance. It may be lost after a Render restart; "
-                "use the YT_COOKIES_B64 environment secret for persistence.",
-            )
+            await message.reply_text("✅ Cookies saved (mode 600). Set <code>YT_COOKIES_B64</code> on Render so they persist across restarts.", parse_mode=ParseMode.HTML)
         except Exception as exc:
-            await message.reply_text(f"❌ {html.escape(str(exc)[:350])}")
-        finally:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            await message.reply_text(f"❌ {exc}")
 
-    @bot.on_message(filters.command("clearcookies") & auth)
-    async def clearcookies_handler(_client: Client, message: Message) -> None:
+    @bot.on_message(filters.command("clearcookies") & _auth_filter())
+    async def _clearcookies(client: Client, message: Message):
         removed = yt_engine.clear_cookies()
-        await message.reply_text("✅ Local cookie file removed." if removed else "No local cookie file was present.")
+        await message.reply_text("✅ Local cookies removed." if removed else "No local cookies found.")
 
-    @bot.on_message(filters.command(["pl", "playlist", "ytpl"]) & auth)
-    async def playlist_command(_client: Client, message: Message) -> None:
-        args = (message.text or "").split()
-        if len(args) < 2:
-            await message.reply_text("Usage: <code>/pl PLAYLIST_URL [480p|720p|best] [range]</code>", parse_mode=ParseMode.HTML)
+    @bot.on_message(filters.command(["dl", "ytdl", "yt"]) & _auth_filter())
+    async def _dl(client: Client, message: Message):
+        args = (message.text or "").split()[1:]
+        if not args:
+            await message.reply_text("Just paste any YouTube link here — no command needed!")
             return
         try:
-            url = yt_engine.validate_youtube_url(args[1])
-            quality = args[2].lower() if len(args) > 2 else "480p"
-            if quality not in {"360p", "480p", "720p", "best"}:
-                quality = "480p"
-            range_spec = args[3] if len(args) > 3 else ""
+            url = yt_engine.validate_youtube_url(args[0])
         except ValueError as exc:
-            await message.reply_text(f"❌ {html.escape(str(exc))}")
+            await message.reply_text(f"❌ {exc}")
             return
-        await _run_playlist(_client, message, message.from_user.id, url, quality, range_spec)
-
-    @bot.on_message(filters.command("resume") & auth)
-    async def resume_handler(client: Client, message: Message) -> None:
-        checkpoint = _read_checkpoint()
-        if not checkpoint:
-            await message.reply_text(
-                "There is no saved playlist checkpoint in this running instance. "
-                "Render's free filesystem is temporary, so a redeploy/restart can erase it. "
-                "Copy the /pl command with the next item number from the last progress message to continue."
-            )
+        if len(args) == 1:
+            await _show_link_menu(message, message.from_user.id, url)
             return
-        next_index = max(1, int(checkpoint["next_index"]))
-        end_index = max(next_index, int(checkpoint["end_index"]))
-        url = yt_engine.validate_youtube_url(str(checkpoint["url"]))
-        await message.reply_text(f"▶️ Resuming at playlist position {next_index}…")
-        await _run_playlist(
-            client,
-            message,
-            message.from_user.id,
-            url,
-            str(checkpoint.get("quality") or "480p"),
-            f"{next_index}-{end_index}",
-        )
+        quality = args[1].lower()
+        if yt_engine.is_playlist_url(url):
+            rng = args[2] if len(args) > 2 else ""
+            await _run_playlist(client, message, message.from_user.id, url, quality if quality in yt_engine.ALLOWED_QUALITIES else "720p", rng)
+        elif quality in yt_engine.ALLOWED_QUALITIES:
+            await _run_single(client, message, message.from_user.id, url, quality)
+        else:
+            await _show_link_menu(message, message.from_user.id, url)
 
-    @bot.on_callback_query(auth & filters.regex(r"^dash:"))
-    async def dashboard_callback(_client: Client, query: CallbackQuery) -> None:
+    @bot.on_message(filters.command(["pl", "ytpl", "playlist"]) & _auth_filter())
+    async def _pl(client: Client, message: Message):
+        args = (message.text or "").split()[1:]
+        if not args:
+            await message.reply_text("Just paste any YouTube playlist link here for the interactive menu!")
+            return
+        try:
+            url = yt_engine.validate_youtube_url(args[0])
+        except ValueError as exc:
+            await message.reply_text(f"❌ {exc}")
+            return
+        if len(args) == 1:
+            await _show_link_menu(message, message.from_user.id, url)
+            return
+        quality = "720p"
+        range_spec = ""
+        for tok in args[1:]:
+            if tok.lower() in yt_engine.ALLOWED_QUALITIES:
+                quality = tok.lower()
+            elif re.fullmatch(r"\d*-\d*|\d+", tok):
+                range_spec = tok
+        await _run_playlist(client, message, message.from_user.id, url, quality, range_spec)
+
+    @bot.on_message(filters.command(["subs", "captions"]) & _auth_filter())
+    async def _subs(client: Client, message: Message):
+        args = (message.text or "").split()[1:]
+        if not args:
+            await message.reply_text("Paste a YouTube link and tap <b>Subs (.srt + .txt)</b>!", parse_mode=ParseMode.HTML)
+            return
+        try:
+            url = yt_engine.validate_youtube_url(args[0])
+        except ValueError as exc:
+            await message.reply_text(f"❌ {exc}")
+            return
+        await _run_subs(client, message, message.from_user.id, url, args[1] if len(args) > 1 else "en")
+
+    # ── Interactive Dashboard Callbacks ──
+    @bot.on_callback_query(_auth_filter() & filters.regex(r"^dash:"))
+    async def _dash_cb(client: Client, query: CallbackQuery):
         action = query.data.split(":", 1)[1]
-        user_id = query.from_user.id
+        uid = query.from_user.id
         await query.answer()
-        back = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="dash:home")]])
+        back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="dash:home")]])
         if action == "home":
-            await _safe_edit(query.message, _dashboard_text(user_id), _dashboard_keyboard())
+            await _safe_edit(query.message, _dashboard_text(uid), markup=_dashboard_kb())
         elif action == "status":
-            checkpoint = _read_checkpoint()
-            cp = f"video {checkpoint['next_index']}" if checkpoint else "none"
+            try:
+                import yt_dlp
+                ytdlp_v = getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
+            except Exception:
+                ytdlp_v = "missing"
+            try:
+                ck = "Loaded ✅" if yt_engine.load_cookie_file() else "Not set ⚠️"
+            except Exception as exc:
+                ck = f"Invalid ({type(exc).__name__})"
+            uptime_m = int((time.monotonic() - STARTED_AT) // 60)
             await _safe_edit(
                 query.message,
-                f"📊 <b>STATUS</b>\n"
-                f"yt-dlp: <code>{html.escape(__import__('yt_dlp').version.__version__)}</code>\n"
-                f"Node: <code>{'available' if shutil.which('node') else 'missing'}</code>\n"
-                f"FFmpeg: <code>{'available' if shutil.which('ffmpeg') else 'missing'}</code>\n"
-                f"Resume checkpoint: <code>{cp}</code>",
-                back,
+                f"📊 <b>LIVE ENGINE STATUS</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                f"yt-dlp: <code>{ytdlp_v}</code>\n"
+                f"Node.js: <code>{'ok' if shutil.which('node') else 'missing'}</code>\n"
+                f"FFmpeg: <code>{'ok' if shutil.which('ffmpeg') else 'missing'}</code>\n"
+                f"Cookies: <code>{ck}</code>\n"
+                f"Uptime: <code>{uptime_m} min</code>",
+                markup=back_kb,
             )
         elif action == "target":
             await _safe_edit(
                 query.message,
-                f"🎯 <b>DESTINATION</b>\nCurrent: <code>{html.escape(_destination_label(user_id))}</code>\n\n"
-                "Add the bot to a group/forum topic and send <code>/settarget</code> there. "
-                "Use <code>/cleartarget</code> to return to this chat.",
-                back,
+                f"🎯 <b>DESTINATION</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                f"Current: <code>{html.escape(_dest_label(uid))}</code>\n\n"
+                "To send uploads to a group or forum topic, add me there and send <code>/settarget</code> inside that chat/topic.\n"
+                "Send <code>/cleartarget</code> anytime to reset back to DM.",
+                markup=back_kb,
             )
         elif action == "cookies":
             await _safe_edit(
                 query.message,
-                "🍪 <b>OPTIONAL COOKIES</b>\n"
-                "Cookies are only for content your own account is allowed to access.\n"
-                "Configure <code>YT_COOKIES_B64</code> as a private Render environment secret, "
-                "or send a Netscape cookies.txt file and reply with <code>/setcookies</code>. "
-                "Do not share cookie files; they can grant account access.",
-                back,
+                "🍪 <b>COOKIE SETUP (STOPS BOT CHECKS)</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                "1. Open Incognito in Chrome &amp; sign in to YouTube.\n"
+                "2. Go to <code>youtube.com/robots.txt</code>.\n"
+                "3. Export <b>Netscape</b> cookies (purple <i>Export</i> button).\n"
+                "4. Close Incognito immediately (don't sign out).\n"
+                "5. Upload the file here &amp; reply with <code>/setcookies</code> — or save its Base64 in Render as <code>YT_COOKIES_B64</code>.",
+                markup=back_kb,
             )
-        elif action == "help":
+        elif action == "tips":
             await _safe_edit(
                 query.message,
-                "📖 <b>COMMANDS</b>\n"
-                "• Send a playlist URL for the interactive menu.\n"
-                "• <code>/pl URL 480p 4-31</code> downloads a custom range.\n"
-                "• <code>/resume</code> continues from the saved position.\n"
-                "• <code>/status</code> shows engine status.\n"
-                "• <code>/settarget</code> / <code>/cleartarget</code> choose the destination.\n"
-                "• <code>/setcookies</code> / <code>/clearcookies</code> manage optional cookies.\n\n"
-                f"Batch limit: <code>{yt_engine.MAX_PLAYLIST_ITEMS}</code> videos per run.",
-                back,
+                "📖 <b>TIPS</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                "• <b>Paste any video/Short link</b> → instant quality &amp; subtitle menu.\n"
+                "• <b>Paste any playlist link</b> → pick quality &amp; range, uploads in order with YouTube captions.\n"
+                "• <b>480p</b> is fastest and safest on Render's free tier for long lectures.\n"
+                "• Power commands: <code>/dl</code>, <code>/pl</code>, <code>/subs</code>, <code>/status</code>.",
+                markup=back_kb,
             )
 
-    @bot.on_callback_query(auth & filters.regex(r"^plq:"))
-    async def quality_callback(_client: Client, query: CallbackQuery) -> None:
+    # ── Single Video Interactive Menu ──
+    @bot.on_callback_query(_auth_filter() & filters.regex(r"^vid:"))
+    async def _vid_cb(client: Client, query: CallbackQuery):
+        _, token, choice = query.data.split(":", 2)
+        entry = _PENDING_VIDEOS.pop(token, None)
+        if not entry:
+            await query.answer("Menu expired — paste the link again.", show_alert=True)
+            return
+        uid, url, meta = entry
+        if query.from_user.id != uid:
+            await query.answer("Only the sender can tap this menu.", show_alert=True)
+            return
+        await query.answer()
+        if choice == "cancel":
+            await _safe_edit(query.message, "🛑 Cancelled.")
+            return
+        if choice == "subs":
+            await _run_subs(client, query.message, uid, url, "en", status_msg=query.message)
+            return
+        if choice == "cap":
+            title = meta.get("title") or "YouTube Video"
+            author = meta.get("author") or ""
+            cap = f"{title}\nChannel: {author}\n\n{url}" if author else f"{title}\n\n{url}"
+            await _safe_edit(query.message, f"📄 <b>YouTube Caption</b>\n━━━━━━━━━━━━━━━━━━━━\n{html.escape(cap)}")
+            return
+        await _run_single(client, query.message, uid, url, choice, status_msg=query.message)
+
+    # ── Playlist Step 1: Quality ──
+    @bot.on_callback_query(_auth_filter() & filters.regex(r"^plq:"))
+    async def _plq_cb(client: Client, query: CallbackQuery):
         _, token, quality = query.data.split(":", 2)
-        entry = PENDING_PLAYLISTS.get(token)
-        if not entry or entry["uid"] != query.from_user.id:
-            await query.answer("This menu expired. Send the playlist link again.", show_alert=True)
+        entry = _PENDING_PLAYLISTS.get(token)
+        if not entry:
+            await query.answer("Menu expired — paste the playlist link again.", show_alert=True)
+            return
+        if query.from_user.id != entry["uid"]:
+            await query.answer("Only the sender can tap this menu.", show_alert=True)
             return
         await query.answer()
         if quality == "cancel":
-            PENDING_PLAYLISTS.pop(token, None)
+            _PENDING_PLAYLISTS.pop(token, None)
+            _WAITING_RANGE.pop(entry["uid"], None)
             await _safe_edit(query.message, "🛑 Cancelled.")
             return
         entry["quality"] = quality
-        WAITING_RANGE[query.from_user.id] = token
+        _WAITING_RANGE[entry["uid"]] = token
+        title = entry["meta"].get("title") or "YouTube Playlist"
         await _safe_edit(
             query.message,
-            f"✅ Quality: <code>{html.escape(quality)}</code>\n\n"
-            "<b>Step 2:</b> Choose a playlist range, or type one yourself (for example <code>4-31</code>, <code>31-</code>, or <code>8</code>).",
-            _playlist_range_keyboard(token),
+            f"📃 <b>{html.escape(title[:100])}</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Selected quality: <code>{quality}</code>\n\n"
+            f"<b>Step 2 of 2:</b> Tap a range below — or just type one (e.g. <code>4-31</code>, <code>5-</code>, <code>12</code>):",
+            markup=_playlist_range_kb(token),
         )
 
-    @bot.on_callback_query(auth & filters.regex(r"^plr:"))
-    async def range_callback(client: Client, query: CallbackQuery) -> None:
-        _, token, selected_range = query.data.split(":", 2)
-        entry = PENDING_PLAYLISTS.get(token)
-        if not entry or entry["uid"] != query.from_user.id:
-            await query.answer("This menu expired. Send the playlist link again.", show_alert=True)
+    # ── Playlist Step 2: Range ──
+    @bot.on_callback_query(_auth_filter() & filters.regex(r"^plr:"))
+    async def _plr_cb(client: Client, query: CallbackQuery):
+        _, token, rng = query.data.split(":", 2)
+        entry = _PENDING_PLAYLISTS.get(token)
+        if not entry:
+            await query.answer("Menu expired — paste the playlist link again.", show_alert=True)
+            return
+        uid = entry["uid"]
+        if query.from_user.id != uid:
+            await query.answer("Only the sender can tap this menu.", show_alert=True)
             return
         await query.answer()
-        if selected_range == "cancel":
-            PENDING_PLAYLISTS.pop(token, None)
-            WAITING_RANGE.pop(query.from_user.id, None)
+        if rng == "cancel":
+            _PENDING_PLAYLISTS.pop(token, None)
+            _WAITING_RANGE.pop(uid, None)
             await _safe_edit(query.message, "🛑 Cancelled.")
             return
-        if selected_range == "back":
-            WAITING_RANGE.pop(query.from_user.id, None)
-            await _safe_edit(query.message, _playlist_quality_text(entry["url"], query.from_user.id), _playlist_quality_keyboard(token))
+        if rng == "back":
+            _WAITING_RANGE.pop(uid, None)
+            await _safe_edit(
+                query.message,
+                _playlist_quality_text(entry["url"], entry["meta"], uid),
+                markup=_playlist_quality_kb(token),
+            )
             return
-        PENDING_PLAYLISTS.pop(token, None)
-        WAITING_RANGE.pop(query.from_user.id, None)
-        range_spec = "" if selected_range == "all" else selected_range
-        await _run_playlist(client, query.message, query.from_user.id, entry["url"], entry["quality"], range_spec, query.message)
+        _PENDING_PLAYLISTS.pop(token, None)
+        _WAITING_RANGE.pop(uid, None)
+        range_spec = "" if rng == "all" else rng
+        await _run_playlist(client, query.message, uid, entry["url"], entry["quality"], range_spec, status_msg=query.message)
 
-    @bot.on_callback_query(auth & filters.regex(r"^cancel:"))
-    async def cancel_callback(_client: Client, query: CallbackQuery) -> None:
-        user_id = int(query.data.split(":", 1)[1])
-        event = CANCEL_EVENTS.get(user_id)
-        if event:
-            event.set()
-            await query.answer("Stopping after the current operation…")
+    @bot.on_callback_query(_auth_filter() & filters.regex(r"^cancel:"))
+    async def _cancel(client: Client, query: CallbackQuery):
+        uid = int(query.data.split(":", 1)[1])
+        ev = _CANCEL_EVENTS.get(uid)
+        if ev:
+            ev.set()
+            await query.answer("Stopping...")
         else:
-            await query.answer("No active playlist.")
+            await query.answer("Already finished.")
 
+    # ── Auto-Menu on ANY Pasted YouTube Link ──
     @bot.on_message(filters.private & filters.text & ~filters.command(
-        ["start", "help", "menu", "status", "pl", "playlist", "ytpl", "resume", "settarget", "target",
-         "cleartarget", "setcookies", "clearcookies"]
-    ) & auth)
-    async def auto_playlist_link(_client: Client, message: Message) -> None:
-        text = (message.text or "").strip()
-        user_id = message.from_user.id
-        # A plain number/range is accepted after the user has chosen quality.
-        if user_id in WAITING_RANGE and re.fullmatch(r"\s*(?:\d+\s*-\s*\d*|\d*\s*-\s*\d+|\d+)\s*", text):
-            token = WAITING_RANGE.pop(user_id, None)
-            entry = PENDING_PLAYLISTS.pop(token, None) if token else None
+        ["start", "help", "menu", "status", "dl", "ytdl", "yt", "pl", "ytpl", "playlist",
+         "subs", "captions", "settarget", "target", "cleartarget", "setcookies", "clearcookies"]
+    ) & _auth_filter())
+    async def _auto_link(client: Client, message: Message):
+        raw_text = (message.text or "").strip()
+        uid = message.from_user.id
+        # Accept custom playlist range like "4-31", "5-", "-10", or "7" during Step 2.
+        if uid in _WAITING_RANGE and re.fullmatch(r"\d+\s*-\s*\d*|\d*\s*-\s*\d+|\d+", raw_text):
+            token = _WAITING_RANGE.pop(uid, None)
+            entry = _PENDING_PLAYLISTS.pop(token, None) if token else None
             if entry:
-                clean_range = re.sub(r"\s+", "", text)
-                await _run_playlist(_client, message, user_id, entry["url"], entry["quality"], clean_range)
+                clean_range = re.sub(r"\s+", "", raw_text)
+                await _run_playlist(client, message, uid, entry["url"], entry["quality"], clean_range)
                 return
-        match = re.search(r"https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/\S+", text)
-        if not match:
+        m = re.search(r"https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/\S+", raw_text)
+        if not m:
             return
         try:
-            url = yt_engine.validate_youtube_url(match.group(0))
+            url = yt_engine.validate_youtube_url(m.group(0))
         except ValueError:
-            await message.reply_text("Please send a YouTube playlist link containing <code>list=...</code>.", parse_mode=ParseMode.HTML)
             return
-        await _show_playlist_menu(message, user_id, url)
+        await _show_link_menu(message, message.from_user.id, url)
 
 
 async def main() -> None:
     global BOT_STATE
-    threading.Thread(target=_start_health_server, name="health-http", daemon=True).start()
+    threading.Thread(target=_start_health_server, daemon=True).start()
     bot = _create_bot()
     _register_handlers(bot)
     await bot.start()
     me = await bot.get_me()
-    BOT_STATE = "running"
-    logger.info("Playlist bot started as @%s", me.username)
+    logger.info("YouTube Studio Bot started as @%s", me.username)
     await bot.set_bot_commands([
-        BotCommand("start", "Open playlist downloader"),
-        BotCommand("pl", "Download a playlist range"),
-        BotCommand("resume", "Resume the last playlist"),
-        BotCommand("status", "Show downloader status"),
-        BotCommand("settarget", "Set a group/topic destination"),
-        BotCommand("target", "Show the current destination"),
-        BotCommand("cleartarget", "Reset destination to this chat"),
-        BotCommand("setcookies", "Set optional Netscape cookies"),
-        BotCommand("clearcookies", "Remove local cookies"),
+        BotCommand("start", "Open the visual dashboard"),
+        BotCommand("status", "Check engine & cookie status"),
+        BotCommand("settarget", "Set destination group/topic"),
+        BotCommand("target", "View current destination"),
+        BotCommand("cleartarget", "Reset destination to DM"),
+        BotCommand("setcookies", "Upload Netscape cookies.txt"),
+        BotCommand("clearcookies", "Clear local cookies"),
     ])
-    try:
-        await idle()
-    finally:
-        BOT_STATE = "stopping"
-        await bot.stop()
-        BOT_STATE = "stopped"
+    BOT_STATE = "running"
+    await idle()
+    await bot.stop()
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
+    asyncio.run(main())
