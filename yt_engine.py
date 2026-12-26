@@ -28,7 +28,10 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PIL import Image
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 
 logger = logging.getLogger("yt_engine")
 
@@ -254,6 +257,8 @@ def prepare_thumbnail(attempt_dir: Path) -> str | None:
     src = max(candidates, key=lambda x: x.stat().st_mtime)
     out = attempt_dir / "yt_thumb.jpg"
     try:
+        if Image is None:
+            return None
         with Image.open(src) as img:
             img = img.convert("RGB")
             img.thumbnail((320, 320), Image.Resampling.LANCZOS)
